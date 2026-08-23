@@ -131,11 +131,12 @@ DAY_MODE = "substrate"
 
 # --- Where drawings come from --------------------------------------------
 
-PATH_SOURCE = "fake"
+PATH_SOURCE = "zmq"
 # "fake"   made-up drawings appear on their own, for testing without the
 #          camera or the tracking program. Uses FAKE_* below.
 # "zmq"    real drawings arrive from the tracking program over a socket.
 #          Start the tracking side too:  python send_path.py
+# they should never be fake but always come from zmq, except for when we use one that is pre-saved and created before the exhibiton manually in rhino. 
 
 FAKE_DRAW_EVERY_S = 200.0
 # In "fake" mode, roughly how often a visitor turns up during an interaction
