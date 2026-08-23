@@ -1,0 +1,162 @@
+{
+    "strokes": [
+        [
+            {
+                "dtype": "compas.geometry/Frame",
+                "data": {
+                    "point": [
+                        500.0,
+                        900.0,
+                        700.0
+                    ],
+                    "xaxis": [
+                        1.0,
+                        0.0,
+                        0.0
+                    ],
+                    "yaxis": [
+                        0.0,
+                        1.0,
+                        0.0
+                    ]
+                },
+                "guid": "5cd76051-5bd5-4d2c-8abf-65c718f86299"
+            },
+            {
+                "dtype": "compas.geometry/Frame",
+                "data": {
+                    "point": [
+                        600.0,
+                        900.0,
+                        750.0
+                    ],
+                    "xaxis": [
+                        1.0,
+                        0.0,
+                        0.0
+                    ],
+                    "yaxis": [
+                        0.0,
+                        1.0,
+                        0.0
+                    ]
+                },
+                "guid": "f56424c5-767c-4cc0-b2c0-c909ae93e041"
+            },
+            {
+                "dtype": "compas.geometry/Frame",
+                "data": {
+                    "point": [
+                        700.0,
+                        900.0,
+                        800.0
+                    ],
+                    "xaxis": [
+                        1.0,
+                        0.0,
+                        0.0
+                    ],
+                    "yaxis": [
+                        0.0,
+                        1.0,
+                        0.0
+                    ]
+                },
+                "guid": "46c3f42a-e8d9-42a6-8929-cf133c1605cd"
+            }
+        ]
+    ],
+    "frames": [
+        {
+            "dtype": "compas.geometry/Frame",
+            "data": {
+                "point": [
+                    500.0,
+                    900.0,
+                    700.0
+                ],
+                "xaxis": [
+                    1.0,
+                    0.0,
+                    0.0
+                ],
+                "yaxis": [
+                    0.0,
+                    1.0,
+                    0.0
+                ]
+            },
+            "guid": "5cd76051-5bd5-4d2c-8abf-65c718f86299"
+        },
+        {
+            "dtype": "compas.geometry/Frame",
+            "data": {
+                "point": [
+                    600.0,
+                    900.0,
+                    750.0
+                ],
+                "xaxis": [
+                    1.0,
+                    0.0,
+                    0.0
+                ],
+                "yaxis": [
+                    0.0,
+                    1.0,
+                    0.0
+                ]
+            },
+            "guid": "f56424c5-767c-4cc0-b2c0-c909ae93e041"
+        },
+        {
+            "dtype": "compas.geometry/Frame",
+            "data": {
+                "point": [
+                    700.0,
+                    900.0,
+                    800.0
+                ],
+                "xaxis": [
+                    1.0,
+                    0.0,
+                    0.0
+                ],
+                "yaxis": [
+                    0.0,
+                    1.0,
+                    0.0
+                ]
+            },
+            "guid": "46c3f42a-e8d9-42a6-8929-cf133c1605cd"
+        }
+    ],
+    "tile_id": "tile_001",
+    "wobj_origin": {
+        "dtype": "compas.geometry/Point",
+        "data": [
+            0.0,
+            0.0,
+            0.0
+        ],
+        "guid": "d53deeee-4679-4326-9733-9d851dc7703c"
+    },
+    "wobj_xaxis": {
+        "dtype": "compas.geometry/Point",
+        "data": [
+            1000.0,
+            0.0,
+            0.0
+        ],
+        "guid": "7cdf1710-5089-47fe-b56b-6d315701f5e2"
+    },
+    "wobj_yaxis": {
+        "dtype": "compas.geometry/Point",
+        "data": [
+            0.0,
+            1000.0,
+            0.0
+        ],
+        "guid": "81422c19-c355-49ee-b002-0042658bb466"
+    }
+}

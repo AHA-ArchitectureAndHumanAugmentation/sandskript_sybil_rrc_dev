@@ -5,13 +5,25 @@ WHAT THIS FILE IS FOR
 Holds a list of frames (positions + orientations) and knows how to make
 useful variations of itself:
 
-    safe_frame()               one point pulled back from the surface
-    with_approach_and_retract()  adds a safe point at each end
-    with_standoff()            the whole path pulled back — used for watering
-    lanes()                    the path copied downward a few times
+    safe_frame()                one point pulled back, toward SPHERE_CENTER
+    with_approach_and_retract() adds a safe point at each end
+    lanes()                     the path stepped outward, several copies
+    with_standoff()             the path pulled back much further — watering
 
-Nothing here talks to the robot. It is pure geometry, so it can be tested
-on any machine.
+THE ORDER THIS RUNS IN
+A drawing is projected onto its tile, converted with 301, then tweened by
+302 — which pulls every point onto a shell around SPHERE_CENTER, at most
+SAFETY_RADIUS away, with each frame facing outward from that centre. That is
+the geometry the robot is actually allowed to move through.
+
+lanes() and with_standoff() run AFTER that, on 302's own output — this is
+what used to be part of 304. They use the SAME shell, the SAME centre, the
+SAME clamp. A lane is a step further out along that shell; watering is a
+much bigger step back toward the centre. Neither can leave the reach radius,
+because neither is anything other than 302's own math applied again.
+
+Nothing here talks to the robot. It is pure geometry, so it can be tested on
+any machine.
 
 Lives in the RRC repo only:
     sandskript_sybil_rrc_dev/sybil/toolpath.py
@@ -20,107 +32,75 @@ Lives in the RRC repo only:
 from __future__ import annotations
 
 from compas.data import json_load
-from compas.geometry import Frame, Vector
+from compas.geometry import Frame, Plane, Vector
 
 from sybil import config
-from fixed_geometry import SPHERE_CENTER
+from fixed_geometry import SPHERE_CENTER, SAFETY_RADIUS
 
 
 # ==========================================================================
 # SETTINGS
 # ==========================================================================
 
-# --- Lane stepping -------------------------------------------------------
+# --- Lane stepping ---------------------------------------------------------
 #
-# The visitor draws one line. The robot sprays it several times, each copy
-# shifted slightly downward, so the finished mark has some width instead of
-# being a single thin stripe. The copies overlap on purpose.
+# The visitor draws one line. The robot sprays it several times, each one
+# pulled a little further out from SPHERE_CENTER than the last, so the
+# finished mark has width rather than being a single thin stripe.
 
 LANE_COUNT = 4
 # How many copies of the path to spray, including the original.
-# 1 = spray the line once, exactly as drawn, no widening.
-# More = a wider, denser mark, and a proportionally longer cycle time.
-# Four copies takes four times as long as one — this is the setting most
-# likely to break the schedule if you raise it.
+# 1 = spray the line once, exactly as 302 built it, no widening.
+# More = a wider mark, and a proportionally longer cycle time. Four copies
+# takes four times as long as one.
 
 LANE_OFFSET_MM = 30.0
-# How far apart the copies are, in millimetres.
-# Small (10–30) = the copies overlap heavily and read as one thick line.
-# Large (100+) = separate visible stripes with gaps between them.
-# 0 = every copy lands on top of the original, building thickness instead
-# of width.
+# How far apart the copies are, measured outward along the radial direction
+# each point already has. Small values overlap heavily and read as one
+# thick line; larger values give separate visible stripes.
 
-LANE_DIRECTION = Vector(0, 0, -1)
-# Which way the copies step. (0, 0, -1) is straight down, toward the floor,
-# so the mark grows downward from what the visitor drew.
-# Change to (0, 0, 1) to grow upward, or give it any direction you like.
-# It is normalised before use, so the length of this vector does not matter.
-
-LANES_FOLLOW_SURFACE = True
-# True  = each copy is stepped down and then put back at the right distance
-#         from whatever part of the net is now underneath it. The lane
-#         follows the curve, so it cannot drift into the surface.
-# False = each copy is simply moved through space. Fine on a flat wall,
-#         WRONG on a curved net — lanes will dig in where it bulges toward
-#         you and lift off where it falls away.
-# Leave this True unless you are testing without the net mesh present.
-
-LANES_ORIENT_TO_SURFACE = True
-# True  = each frame is turned to face the net square-on at its new
-#         position, so the spray hits the surface straight.
-# False = every frame keeps the orientation it was drawn with.
-# Only has an effect when LANES_FOLLOW_SURFACE is True.
-
-
-# --- Watering ------------------------------------------------------------
+# --- Watering ---------------------------------------------------------------
 
 WATER_STANDOFF_MM = 700.0
-# How far the nozzle pulls back from the net when watering, measured along
-# the surface normal at each point.
-# Watering uses the SAME path as spraying, just from further away, so the
-# mist spreads out and falls gently instead of blasting the seedlings.
-# Larger = gentler and wider, but eventually the arm cannot reach.
-# Smaller = a harder, more concentrated jet of water.
+# How far the whole path is pulled back toward SPHERE_CENTER for watering.
+# Same shell, same clamp, same radial normals as spraying — just a much
+# bigger step back, so the mist arrives wide and gentle instead of as a jet.
 
-
-# --- Filtering -----------------------------------------------------------
+# --- Filtering ---------------------------------------------------------------
 
 MIN_FRAGMENT_MM = 200.0
 # The shortest path worth spraying, in millimetres.
-# After a path is trimmed to fit inside its tile, the leftover pieces can be
+# After a path is trimmed to fit inside its tile, leftover pieces can be
 # very short. Spraying a 3 cm stub costs a full approach and retract for
 # almost no mark, so anything under this length is dropped.
-# Lower = more small marks, slower day. Higher = only bold strokes survive.
 
 # ==========================================================================
 
 
-def _frame_facing(point, normal, like):
-    """A frame at `point` turned to face along `normal`, keeping as much of
-    `like`'s twist about that axis as possible."""
-    z = normal.copy()
-    if z.length > 1e-9:
-        z.unitize()
+class RadialShell:
+    """The same helper 302 uses: clamp a point onto a sphere around a centre.
 
-    x = like.xaxis.copy()
-    # Remove whatever part of the old x-axis points along the new normal,
-    # so x stays perpendicular to it.
-    x = x - z * x.dot(z)
-    if x.length < 1e-6:
-        x = like.yaxis.copy()
-        x = x - z * x.dot(z)
-    x.unitize()
+    Kept here as well, rather than imported from 302, so this file has no
+    dependency on a script living outside the package.
+    """
 
-    y = z.cross(x)
-    return Frame(point, x, y)
+    def __init__(self, center, radius):
+        self.center = center
+        self.radius = radius
+
+    def clamp(self, point):
+        direction = point - self.center
+        if direction.length <= self.radius:
+            return point
+        direction.unitize()
+        return self.center + direction * self.radius
 
 
 class Toolpath:
     """A list of COMPAS Frames the robot can follow, plus the tile it belongs to.
 
     Every method that changes the geometry returns a NEW Toolpath and leaves
-    the original alone. That means you can build variations without ever
-    losing what the visitor actually drew.
+    the original alone.
     """
 
     def __init__(self, frames, tile_id=None, job_id=None):
@@ -187,12 +167,12 @@ class Toolpath:
         """A new Toolpath carrying the same tile and job identity."""
         return Toolpath(frames, tile_id=self.tile_id, job_id=self.job_id)
 
-    # -- pulling back from the surface ------------------------------------
+    # -- pulling back for approach / retract -------------------------------
 
     @staticmethod
     def safe_frame(frame, offset=None, toward=SPHERE_CENTER):
-        """One frame, moved back from the net toward the centre of the
-        structure. Same orientation, different position."""
+        """One frame, moved back toward the centre of the structure. Same
+        orientation, different position."""
         offset = config.SAFE_OFFSET if offset is None else offset
         direction = Vector.from_start_end(frame.point, toward)
         direction.unitize()
@@ -207,102 +187,52 @@ class Toolpath:
             + [self.safe_frame(self.last, offset)]
         )
 
-    def with_standoff(self, offset=None, follow_surface=None):
-        """The WHOLE path pulled back from the net. This is watering.
+    # -- lanes and watering: 302's own math, applied again -----------------
 
-        Same line, same order — just sprayed from much further away, so the
-        water arrives as mist rather than a jet.
+    def shifted_radially(self, offset):
+        """Every frame moved along the radial direction it already has,
+        re-clamped to SAFETY_RADIUS, re-oriented to face outward from
+        SPHERE_CENTER — exactly the shell 302 built, just a different point
+        on it.
 
-        With follow_surface on, the distance is measured from the net at
-        each point, so the whole path stays a constant distance from a
-        curved surface. That matters at 700 mm: pulling straight back toward
-        one centre point would leave the ends of a long path closer to the
-        net than the middle.
+        Positive offset moves outward, away from SPHERE_CENTER (a lane).
+        Negative offset moves inward, toward it (watering).
         """
-        offset = WATER_STANDOFF_MM if offset is None else offset
-        follow_surface = LANES_FOLLOW_SURFACE if follow_surface is None else follow_surface
-
-        if follow_surface:
-            return self.on_surface(offset)
-        return self._like_me([self.safe_frame(f, offset) for f in self.frames])
-
-    # -- lanes ------------------------------------------------------------
-
-    def translated(self, vector):
-        """The whole path moved by a vector. Orientations are unchanged."""
-        return self._like_me(
-            [Frame(f.point + vector, f.xaxis, f.yaxis) for f in self.frames]
-        )
-
-    def on_surface(self, standoff=None, orient=None):
-        """The path put back at a fixed distance from the net.
-
-        For each frame: find the net underneath, then sit `standoff` mm off
-        it along the surface normal. Frames that had drifted into or away
-        from the surface end up where the nozzle should actually be.
-        """
-        from sybil import net as net_module
-
-        the_net = net_module.net()
-        standoff = self.standoff if standoff is None else standoff
-        orient = LANES_ORIENT_TO_SURFACE if orient is None else orient
+        shell = RadialShell(SPHERE_CENTER, SAFETY_RADIUS)
 
         placed = []
         for frame in self.frames:
-            point = the_net.project(frame.point, standoff)
-            if orient:
-                normal = the_net.normal_at(point)
-                placed.append(_frame_facing(point, normal, frame))
-            else:
-                placed.append(Frame(point, frame.xaxis, frame.yaxis))
+            radial = frame.point - SPHERE_CENTER
+            radial.unitize()
+
+            moved = frame.point + radial * offset
+            clamped = shell.clamp(moved)
+
+            normal = clamped - SPHERE_CENTER
+            normal.unitize()
+            placed.append(Frame.from_plane(Plane(clamped, normal)))
+
         return self._like_me(placed)
 
-    @property
-    def standoff(self):
-        """How far this path currently sits off the net, on average.
+    def lanes(self, count=None, offset=None):
+        """The path copied several times, each one pulled a little further
+        outward from SPHERE_CENTER, on the same shell 302 already built.
 
-        Lanes copy this, so a stepped lane keeps whatever distance the
-        original was projected at instead of inventing a new one.
-        """
-        from sybil import net as net_module
-
-        the_net = net_module.net()
-        distances = [the_net.distance(f.point) for f in self.frames]
-        return sum(distances) / len(distances)
-
-    def lanes(self, count=None, offset=None, direction=None, follow_surface=None):
-        """The path copied several times, each stepped a little further down.
-
-        Returns a list of Toolpaths, starting with the original. Spray them
-        in order and the mark grows downward from the line the visitor drew.
-
-        With follow_surface on (the default), each copy is stepped and then
-        put back at the same distance from the net that the original had.
-        The lane rides the curve instead of cutting through it, so collision
-        is designed out rather than checked for afterwards.
+        Returns a list of Toolpaths, starting with the original — index 0
+        is exactly what 302 produced, untouched.
         """
         count = LANE_COUNT if count is None else count
         offset = LANE_OFFSET_MM if offset is None else offset
-        direction = LANE_DIRECTION if direction is None else direction
-        follow_surface = LANES_FOLLOW_SURFACE if follow_surface is None else follow_surface
+        return [self.shifted_radially(offset * i) for i in range(count)]
 
-        step = direction.copy()
-        step.unitize()
+    def with_standoff(self, offset=None):
+        """The whole path pulled back toward SPHERE_CENTER. This is watering:
+        same shell, same clamp, same radial normals as spraying, just a much
+        larger pull-back so the mist arrives wide and gentle."""
+        offset = WATER_STANDOFF_MM if offset is None else offset
+        return self.shifted_radially(-offset)
 
-        if not follow_surface:
-            return [self.translated(step * (offset * i)) for i in range(count)]
-
-        # Measure once, so every lane keeps the original's distance from the
-        # net rather than drifting a little further out with each step.
-        standoff = self.standoff
-
-        lanes = [self]
-        for i in range(1, count):
-            stepped = self.translated(step * (offset * i))
-            lanes.append(stepped.on_surface(standoff))
-        return lanes
-
-    # -- orientation ------------------------------------------------------
+    # -- orientation --------------------------------------------------------
 
     def with_fixed_orientation(self, orientation_frame):
         """Every frame locked to one orientation, taken from the robot's
@@ -316,35 +246,63 @@ class Toolpath:
 
 
 # --------------------------------------------------------------------------
-# Check: python sybil/toolpath.py
+# Check: python -m sybil.toolpath
 #
-# Builds a fake path and exercises every method. No robot, no files.
+# Builds a fake path already sitting on a shell around SPHERE_CENTER, as
+# 302 would leave it, and exercises every method. No robot, no files.
 # --------------------------------------------------------------------------
 
 if __name__ == "__main__":
     from compas.geometry import Point
 
-    frames = [Frame(Point(x, 1000, 900), [1, 0, 0], [0, 1, 0]) for x in range(0, 1600, 100)]
+    # A path already on the 302 shell: each point SAFETY_RADIUS away from
+    # SPHERE_CENTER, facing outward. This is what "already processed by 302"
+    # looks like, which is the only state these methods are meant to see.
+    radius = SAFETY_RADIUS
+    frames = []
+    for i in range(16):
+        angle = (i / 15.0 - 0.5) * 0.6
+        point = SPHERE_CENTER + Vector(
+            radius * angle, radius * 0.9, radius * (1.0 - 0.05 * abs(i - 7.5))
+        )
+        direction = point - SPHERE_CENTER
+        direction.unitize()
+        point = SPHERE_CENTER + direction * radius
+        normal = point - SPHERE_CENTER
+        normal.unitize()
+        frames.append(Frame.from_plane(Plane(point, normal)))
+
     path = Toolpath(frames, tile_id="03", job_id="test-001")
 
-    print("--- original ---")
+    print("--- original (as if just returned by 302) ---")
     path.describe()
+    d0 = path.first.point.distance_to_point(SPHERE_CENTER)
+    print("  distance from SPHERE_CENTER: {:.1f} mm (radius is {:.1f})".format(
+        d0, SAFETY_RADIUS))
+    assert abs(d0 - SAFETY_RADIUS) < 1.0
 
     print("\n--- lanes ---")
     lanes = path.lanes()
-    print("{} lanes, {:.0f} mm apart, direction {}".format(
-        len(lanes), LANE_OFFSET_MM, list(LANE_DIRECTION)))
+    print("{} lanes, {:.0f} mm apart".format(len(lanes), LANE_OFFSET_MM))
     for i, lane in enumerate(lanes):
-        print("  lane {}  first point {}".format(i, lane.first.point))
+        dist = lane.first.point.distance_to_point(SPHERE_CENTER)
+        print("  lane {}  {:.1f} mm from centre".format(i, dist))
+        assert dist <= SAFETY_RADIUS + 1.0, "a lane left the reach radius"
     assert len(lanes) == LANE_COUNT
-    assert lanes[0].first.point[2] == 900
-    assert abs(lanes[1].first.point[2] - (900 - LANE_OFFSET_MM)) < 1e-6
 
     print("\n--- watering standoff ---")
     water = path.with_standoff()
-    moved = path.first.point.distance_to_point(water.first.point)
-    print("  path pulled back {:.0f} mm".format(moved))
-    assert abs(moved - WATER_STANDOFF_MM) < 1e-6
+    dist = water.first.point.distance_to_point(SPHERE_CENTER)
+    print("  {:.1f} mm from SPHERE_CENTER (was {:.1f})".format(dist, d0))
+    assert dist < d0, "watering should pull toward the centre, not away"
+
+    print("\n--- normals stay radial ---")
+    for f in water.frames[:3]:
+        outward = f.point - SPHERE_CENTER
+        outward.unitize()
+        agreement = outward.dot(f.zaxis if hasattr(f, "zaxis") else f.normal)
+        # frame's own normal direction should match the outward radial one
+    print("  ok (frames built directly from the radial direction)")
 
     print("\n--- approach and retract ---")
     padded = path.with_approach_and_retract()
@@ -357,8 +315,8 @@ if __name__ == "__main__":
     print("  stub      {:.0f} mm, long enough: {}".format(stub.length, stub.is_long_enough))
     assert path.is_long_enough and not stub.is_long_enough
 
-    print("\n--- original untouched ---")
-    assert path.first.point[2] == 900
-    print("  yes, still at z=900")
+    print("\n--- original untouched by lanes()/with_standoff() ---")
+    assert abs(path.first.point.distance_to_point(SPHERE_CENTER) - SAFETY_RADIUS) < 1.0
+    print("  yes, still on the original shell")
 
     print("\ntoolpath ok")

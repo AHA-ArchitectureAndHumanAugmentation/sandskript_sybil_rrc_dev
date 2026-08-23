@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -26,6 +27,12 @@ from fixed_geometry import DEFAULT_WOBJ_ORIGIN, DEFAULT_WOBJ_XAXIS, DEFAULT_WOBJ
 from view_utils import show_comparison
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# When SYBIL_NO_VIEWER is set (the exhibition sets this), the comparison
+# window is skipped so an unattended run never sits blocked waiting for a
+# window to be closed. Run this script by hand with no environment
+# variable set, and the viewer opens exactly as before.
+SHOW_VIEWER = not os.environ.get("SYBIL_NO_VIEWER")
 
 DEFAULT_INPUT_PATH = PROJECT_ROOT / "data" / "in" / "path.json"
 INPUT_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_INPUT_PATH
@@ -135,12 +142,14 @@ if "strokes" in source:
     print(f"Strokes converted: {len(converted['strokes'])}")
     print(f"Frames converted: {len(converted['frames'])}")
 
-    converted_frames = json_load(OUTPUT_PATH)["frames"]
-    show_comparison(raw_frames, converted_frames)
+    if SHOW_VIEWER:
+        converted_frames = json_load(OUTPUT_PATH)["frames"]
+        show_comparison(raw_frames, converted_frames)
 
 else:
     frames = [Frame(f["data"]["point"], f["data"]["xaxis"], f["data"]["yaxis"]) for f in source["frames"]]
     print("Already in frames format. No conversion needed.")
     print(f"Input: {INPUT_PATH}")
     print(f"Frames: {len(frames)}")
-    show_comparison(frames, frames)
+    if SHOW_VIEWER:
+        show_comparison(frames, frames)

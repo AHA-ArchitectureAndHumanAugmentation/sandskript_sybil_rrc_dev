@@ -268,37 +268,44 @@ def geometry_from_job(message):
     Tracking projects the drawing onto the assigned tile and writes a json.
     The JOB says where it is. That file is what goes into 301.
 
-    A JOB carries either:
-        path_file   a path to the json tracking wrote     <- preferred
-        points      the projected points, sent inline
+    A JOB carries one of:
+        path        the json CONTENT itself               <- preferred
+        path_file   a path to a json on disk
+        points      bare projected points
 
-    Returns (path_on_disk, points). Exactly one is set, the other is None.
+    Content is preferred because a file path only means something on the
+    machine that wrote it — the two programs may be on different PCs.
+
+    Returns (path_data, path_file, points). Exactly one is set.
 
     This does NOT project anything. A JOB arrives already projected onto its
     tile, so missing geometry is a tracking failure and has to be visible —
     not smoothed over with a substitute that was never put on a tile.
     """
+    path_data = message.get("path")
     path_file = message.get("path_file")
     points = message.get("points")
+
+    if path_data:
+        return path_data, None, None
 
     if path_file:
         resolved = Path(path_file)
         if not resolved.exists():
             raise LinkError(
                 "JOB {} points at {}, which does not exist. If tracking runs "
-                "on another machine, that folder has to be shared — or the "
-                "points sent inline instead.".format(
-                    message.get("job_id"), resolved)
+                "on another machine, send the json content instead of a "
+                "path.".format(message.get("job_id"), resolved)
             )
-        return resolved, None
+        return None, resolved, None
 
     if points:
-        return None, points
+        return None, None, points
 
     raise LinkError(
-        "JOB {} has neither path_file nor points. Tracking projects the "
-        "drawing onto the tile before sending, so an empty JOB means that "
-        "step failed.".format(message.get("job_id"))
+        "JOB {} carries no geometry. Tracking projects the drawing onto the "
+        "tile before sending, so an empty JOB means that step "
+        "failed.".format(message.get("job_id"))
     )
 
 

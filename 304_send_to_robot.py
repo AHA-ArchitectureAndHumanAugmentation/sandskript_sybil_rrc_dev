@@ -77,7 +77,7 @@ USE_LANES = False
 
 # --- Orientation ---------------------------------------------------------
 
-ORIENTATION_MODE = "fixed"
+ORIENTATION_MODE = "radial"
 # "fixed"   every frame locked to the robot's live orientation at HOME.
 #           Avoids the wrist twisting along the path.
 # "radial"  each frame keeps its own orientation from 302's tween.

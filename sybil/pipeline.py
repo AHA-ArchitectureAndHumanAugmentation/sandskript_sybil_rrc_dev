@@ -50,6 +50,18 @@ PIPELINE_TIMEOUT_S = 120.0
 # Generous: a slow projection is better than a lost visitor. If it times
 # out, that drawing is abandoned and the robot carries on.
 
+# --- Lanes ---------------------------------------------------------------
+#
+# Lanes and watering do NOT happen before 301/302 any more, and 302 is never
+# asked to tween onto a different radius for them. 301 and 302 run ONCE per
+# drawing, exactly as they always have, with no arguments beyond the file.
+#
+# Everything after that — lane stepping, the watering standoff — happens on
+# 302's OWN OUTPUT, in sybil/toolpath.py, using 302's own radial-shell math
+# (same SPHERE_CENTER, same SAFETY_RADIUS clamp). One place does that job,
+# not two. See LANE_COUNT, LANE_OFFSET_MM, WATER_STANDOFF_MM in toolpath.py.
+# Set to None to water from the same distance as spraying.
+
 # --- Preview gate --------------------------------------------------------
 
 SHOW_PREVIEW = False
@@ -71,10 +83,22 @@ CONFIRM_BEFORE_RUN = False
 # BOTH of these must be False for a real exhibition day, or the robot stops
 # and waits for a person who is not there.
 
-PREVIEW_ONLY_FIRST = True
-# When SHOW_PREVIEW is on, only show the viewer for the FIRST toolpath of a
-# run rather than all 64. Lets you check the geometry is sane, then let the
-# rest go through.
+PREVIEW_ONLY_FIRST = False
+# True  = show the viewer only for the FIRST toolpath of a run, then let the
+#         rest through. For a quick sanity check of the geometry.
+# False = show it before EVERY toolpath. This is what debug mode is for:
+#         you look at each path, close the window, and it runs.
+
+GATE_ROTATION = True
+# Whether the watering rotations are gated too.
+# True  = yes. EVERY toolpath opens the viewer, watering included. A watering
+#         path can be wrong exactly like any other, and debug mode exists to
+#         see where the arm would go before it goes there.
+#         Note the morning rotation is one window per tile — 25 tiles, 25
+#         windows. That is the cost of checking all of them.
+# False = skip the rotations, gate only the drawn paths.
+#
+# Debug mode in main.py sets this to True. Change it there, not here.
 
 # ==========================================================================
 
@@ -197,7 +221,8 @@ def run_301_302(capture):
     print("  [pipeline] 301 -> {}".format(compas_file.name), flush=True)
 
     # 302 takes 301's OUTPUT, not the raw capture. It does the tweening that
-    # pulls the path into the robot's reach.
+    # pulls the path into the robot's reach. It runs with its OWN settings —
+    # nothing here overrides them.
     _run(PROCESS_SCRIPT, compas_file)
     processed = processed_path_for(capture)
     if not processed.exists():
@@ -223,7 +248,8 @@ def toolpath_from_drawing(points, tile_id=None):
     return toolpath
 
 
-def toolpath_from_projected(path_file=None, points=None, tile_id=None):
+def toolpath_from_projected(path_data=None, path_file=None, points=None,
+                            tile_id=None):
     """A path tracking has already projected onto its tile, ready to run.
 
     Tracking writes a json; this takes it through 301 and 302.
@@ -238,18 +264,44 @@ def toolpath_from_projected(path_file=None, points=None, tile_id=None):
     """
     from sybil.toolpath import Toolpath
 
-    if path_file is not None:
+    if path_data is not None:
+        capture = write_capture(path_data, tile_id=tile_id)
+    elif path_file is not None:
         capture = adopt_capture(Path(path_file), tile_id=tile_id)
     elif points:
         capture = save_capture(points, tile_id=tile_id)
     else:
-        raise PipelineError("Nothing to process: no path_file and no points.")
+        raise PipelineError("Nothing to process: the JOB carried no geometry.")
 
     processed = run_301_302(capture)
     toolpath = Toolpath.from_json(processed)
     print("  [pipeline] {} frame(s), {:.0f} mm".format(
         len(toolpath), toolpath.length), flush=True)
     return toolpath
+
+
+def write_capture(path_data, tile_id=None):
+    """Write the json tracking sent into data/in, where 301 looks for it.
+
+    Written exactly as it arrived, apart from adding the tile id if tracking
+    left it out. Nothing is reshaped: whatever tracking produced is what 301
+    reads, so the two cannot quietly disagree about the format.
+    """
+    folder = config.IN_DIR / _timestamp()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "path.json"
+
+    data = dict(path_data)
+    if tile_id is not None and not data.get("tile_id"):
+        data["tile_id"] = tile_id
+
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    strokes = data.get("strokes")
+    detail = ("{} stroke(s)".format(len(strokes)) if strokes
+              else "{} key(s)".format(len(data)))
+    print("  [pipeline] received {} -> {}".format(detail, folder.name), flush=True)
+    return target
 
 
 def adopt_capture(source, tile_id=None):
@@ -340,11 +392,18 @@ def confirm(label=""):
     return True
 
 
-def gate(toolpath, label=""):
+def gate(toolpath, label="", is_rotation=False):
     """Both checks, in order: look at it, then agree to it.
+
+    In preview mode nothing moves, so closing the window and pressing Enter
+    simply lets the loop carry on as though the robot had run — which is
+    exactly what you want when checking the shape of a day.
 
     Returns True if the robot should go ahead.
     """
+    if is_rotation and not GATE_ROTATION:
+        return True
+
     preview(toolpath, label=label)
     return confirm(label=label)
 
@@ -407,3 +466,38 @@ if __name__ == "__main__":
 # Run by hand, nothing changes — the viewer still opens. Only this pipeline
 # sets the variable, and only when the preview gate is off.
 # --------------------------------------------------------------------------
+
+
+def toolpaths_for(path_data, tile_id=None, material="substrate"):
+    """A drawn path in, the toolpaths to actually run out.
+
+    301 and 302 run ONCE — 302 does exactly what it has always done: tween
+    the path into the robot's reach, frames radiating from SPHERE_CENTER.
+
+    Everything else happens on that result, in sybil/toolpath.py, using
+    302's own radial-shell math:
+
+        substrate -> several lanes, each a step further out
+        water     -> one pass, pulled back toward the centre
+
+    Returns a list of Toolpath.
+    """
+    from sybil.toolpath import Toolpath
+
+    capture = write_capture(path_data, tile_id=tile_id)
+    processed = run_301_302(capture)
+    base = Toolpath.from_json(processed)
+    base.tile_id = tile_id
+
+    if material == "water":
+        toolpaths = [base.with_standoff()]
+    else:
+        toolpaths = base.lanes()
+
+    for index, toolpath in enumerate(toolpaths):
+        detail = ("lane {} of {}".format(index + 1, len(toolpaths))
+                  if len(toolpaths) > 1 else material)
+        print("  [pipeline] {} — {} frames, {:.0f} mm".format(
+            detail, len(toolpath), toolpath.length), flush=True)
+
+    return toolpaths

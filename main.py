@@ -52,8 +52,8 @@ from sybil.toolpath import Toolpath
 DEBUG_MODE = True
 # THE ONE SWITCH. True = sit-and-watch mode:
 #
-#   - the viewer opens before the first toolpath, so you can see the
-#     geometry before anything moves
+#   - the viewer opens before EVERY toolpath, so you see where the
+#     arm would go before it goes there
 #   - the robot waits for you to press Enter before EVERY toolpath
 #   - nothing happens that you did not agree to
 #
@@ -72,14 +72,48 @@ MODE = "preview"
 # "execute"  Connects to ROS and moves the real arm. Everything below is
 #            then real.
 
+# --- What to run ---------------------------------------------------------
+
+RUN_ONLY = "interaction"
+# Which part of the day to run. Testing one part at a time is much easier
+# than watching for a fault somewhere inside eight hours.
+#
+# "day"           the whole thing, start to finish. Do this once the parts
+#                 below all work, to check they join up properly.
+#
+# "interaction"   one interaction window only. Visitors draw, the robot
+#                 sprays layer 1. Stops when the window closes or the cap is
+#                 reached. This is the part that needs the tracking program.
+#
+# "maintenance"   one maintenance window only: layers 2, 3, 4 on the
+#                 drawings already on disk, then watering. Needs an
+#                 interaction run first, so there is something to work on.
+#
+# "rotation"      the watering rotation only, once, over every tile. What
+#                 happens before opening and after closing.
+
 # --- Time ----------------------------------------------------------------
 
 FAST_FORWARD = 120
-# How many times faster than real time to run. 1 = real time, a real day.
-# 120 = a whole exhibition day in about five minutes, for testing.
-# Ignored when MODE is "execute" — the real robot runs at real speed.
+# How many times faster than real time the CLOCK runs.
+#   1   = real time. Windows last their real 30 and 90 minutes. This is what
+#         you want when testing against the tracking program, because its
+#         waits are in real seconds — at any higher speed a window closes
+#         before tracking has finished answering.
+#   120 = a whole day in about five minutes. For checking the shape of a day
+#         on its own, with no tracking program attached.
+# Ignored when MODE is "execute" — a real day runs at real speed.
 
-START_AT = None
+PREVIEW_MOTION_SPEED = 60
+# How many times faster than real time the PREVIEW ROBOT moves.
+# Nothing actually moves in preview, so there is no reason to sit through a
+# five minute spray. This is separate from FAST_FORWARD on purpose: the
+# robot can be fast while the clock stays real.
+#   1  = sleep for as long as the motion would really take.
+#   60 = motions finish more or less instantly.
+# Ignored when MODE is "execute".
+
+START_AT = "10:00"
 # Where in the day to begin, as "HH:MM".
 # None in preview mode = start at DAY_START and play the whole day through.
 # None in execute mode = start at the real time of day, which is what you
@@ -245,6 +279,8 @@ class DayRunner:
         if ready is None:
             return None
 
+        self.log("a drawing arrived — {}".format(ready.get("job_id")))
+
         job_id = ready.get("job_id")
         if not job_id:
             self.log("a drawing arrived with no job id — ignored", 1)
@@ -269,7 +305,7 @@ class DayRunner:
         # Tracking has projected the drawing onto the tile and written a
         # json. Find it — this refuses rather than inventing geometry.
         try:
-            path_file, points = geometry_from_job(job)
+            path_data, path_file, points = geometry_from_job(job)
         except LinkError as error:
             self.log("REFUSED — {}".format(error), 1)
             self.link.done(job_id, tile.id, aborted=True, reason=str(error))
@@ -278,7 +314,8 @@ class DayRunner:
         # 301 converts to COMPAS, 302 tweens it into the robot's reach.
         try:
             toolpath = pipeline.toolpath_from_projected(
-                path_file=path_file, points=points, tile_id=tile.id)
+                path_data=path_data, path_file=path_file, points=points,
+                tile_id=tile.id)
         except Exception as error:
             self.log("pipeline failed — {}".format(error), 1)
             self.link.done(job_id, tile.id, aborted=True, reason=str(error))
@@ -360,7 +397,8 @@ class DayRunner:
         is_water = job.kind.is_water or layer == "water"
 
         label = "{} layer {}".format(job.job_id, layer)
-        if not pipeline.gate(toolpath, label=label):
+        is_rotation = job.source in ("tile_path", "idle")
+        if not pipeline.gate(toolpath, label=label, is_rotation=is_rotation):
             self.log("skipped by request", 1)
             return False
 
@@ -611,6 +649,59 @@ class DayRunner:
 
     # -- the loop ---------------------------------------------------------
 
+    def run_part(self):
+        """Run one part of the day on its own, then stop.
+
+        Each part is the SAME code the full day uses — not a copy — so
+        anything that works here works there.
+        """
+        if RUN_ONLY == "rotation":
+            self.do_rotation("WATERING ROTATION")
+            return
+
+        if RUN_ONLY == "interaction":
+            window = self.schedule.window_number(self.clock.now()) or 1
+            self.window_state.sync(window)
+            self.banner("INTERACTION WINDOW {} — max {} visitors".format(
+                window, self.window_state.cap))
+            self.log("waiting for drawings. Ctrl+C to stop.")
+
+            while not self.window_state.is_full:
+                if self.schedule.phase(self.clock.now()) is not Phase.INTERACTION:
+                    self.log("the window closed")
+                    break
+                self.do_interaction()
+
+            if self.window_state.is_full:
+                self.log("window full — {} drawing(s) done".format(
+                    self.window_state.used))
+            return
+
+        if RUN_ONLY == "maintenance":
+            window = self.schedule.window_number(self.clock.now()) or 1
+            jobs_due = self.store.needing_layers()
+            water_due = self.store.needing_water()
+
+            if not jobs_due and not water_due:
+                self.banner("NOTHING TO MAINTAIN")
+                self.log("No drawings on disk for today.")
+                self.log("Run RUN_ONLY = \"interaction\" first, so there is")
+                self.log("something for this to work on.")
+                return
+
+            self.banner("MAINTENANCE WINDOW {}".format(window))
+            b_tiles = self.tiles.b_tiles_for_window(window)
+            plan = self.schedule.plan_for(len(jobs_due), len(b_tiles),
+                                          now=self.clock.now())
+            self.log("{} drawing(s), {} B tile(s) — plan {}".format(
+                len(jobs_due), len(b_tiles), plan.value.upper()))
+            self.run_maintenance(window, plan)
+            return
+
+        raise ValueError(
+            "RUN_ONLY must be day, interaction, maintenance or rotation — "
+            "not {!r}".format(RUN_ONLY))
+
     def run(self):
         self.banner("SYBIL — {} day, {} mode".format(
             self.day_mode.value.upper(), MODE.upper()))
@@ -621,7 +712,8 @@ class DayRunner:
         # The preview session must run at the same speed as the day clock,
         # or a fast-forwarded day still spends real minutes on every spray.
         if MODE == "preview":
-            session = PreviewSession(time_scale=1.0 / max(1.0, float(FAST_FORWARD)))
+            session = PreviewSession(
+                time_scale=1.0 / max(1.0, float(PREVIEW_MOTION_SPEED)))
         else:
             session = RobotSession()
 
@@ -633,6 +725,14 @@ class DayRunner:
             self.session = session
             self.executor = ToolpathExecutor(session)
             self.executor.setup()
+
+            if RUN_ONLY != "day":
+                self.run_part()
+                if self.link is not None:
+                    self.link.__exit__(None, None, None)
+                    self.link = None
+                self.finish()
+                return
 
             morning_done = False
             evening_done = False
@@ -676,6 +776,16 @@ class DayRunner:
                 else:
                     self.clock.sleep(60)
 
+                # A drawing can arrive at any time, including outside an
+                # interaction window. Answer it rather than letting tracking
+                # sit there timing out with no idea why.
+                if self.link is not None and phase is not Phase.INTERACTION:
+                    stray = self.link.poll_path_ready()
+                    if stray is not None:
+                        self.log("a drawing arrived during {} — not accepting "
+                                 "right now".format(phase.value))
+                        self.announce("holding", force=True)
+
                 self.phase = phase
 
         if self.link is not None:
@@ -700,13 +810,21 @@ def apply_debug_mode():
     """
     pipeline.SHOW_PREVIEW = DEBUG_MODE
     pipeline.CONFIRM_BEFORE_RUN = DEBUG_MODE
-    pipeline.PREVIEW_ONLY_FIRST = True   # once is enough; 64 windows is not
+    pipeline.PREVIEW_ONLY_FIRST = False
+    pipeline.GATE_ROTATION = DEBUG_MODE
+    # Every toolpath, no exceptions. Watering included. The whole point of
+    # debug mode is seeing where the arm would go before it goes there, and a
+    # watering path can be wrong exactly like any other.
+
+    if RUN_ONLY != "day":
+        print("\nRunning ONE PART only: {}".format(RUN_ONLY.upper()))
+        print("Set RUN_ONLY = \"day\" for the whole thing.")
 
     if DEBUG_MODE:
         print("\n" + "=" * 60)
         print("DEBUG MODE — you are in control")
         print("=" * 60)
-        print("  The viewer opens before the first toolpath.")
+        print("  The viewer opens before EVERY toolpath.")
         print("  The robot waits for Enter before every toolpath.")
         print("  Press 's' instead of Enter to skip one.")
         print("  Set DEBUG_MODE = False at the top of main.py to run alone.")
