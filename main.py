@@ -1,44 +1,51 @@
 #!/usr/bin/env python3
 """
-run_day.py — the exhibition.
+main.py — the exhibition.
 
 WHAT THIS IS
-Start it in the morning, leave it running. It reads the clock, decides what
-the robot should be doing, and does it:
+Start it in the morning, leave it running.
 
-    before 10:00    waters every tile
-    interaction     a visitor draws, the robot sprays it immediately
-    maintenance     layers 2, 3, 4 on those drawings, then watering
+    before 10:00    waters every tile using its own pre-drawn path
+    interaction     a visitor draws, the robot sprays layer 1 immediately
+    maintenance     tiles drawn on this session get their remaining layers,
+                    then all their watering; every other tile — A or B —
+                    is watered using its own pre-drawn path
     after the last  waters every tile again
 
-It never asks you to press Enter. That is the difference between this and
-304 — 304 is for running one path by hand, this runs a whole day alone.
+It never asks you to press Enter unless DEBUG_MODE is on. That is the
+difference between this and 304 — 304 is for running one path by hand, this
+runs a whole day alone.
 
-HOW TO TRY IT WITHOUT A ROBOT
-Leave MODE as "preview" and set FAST_FORWARD to something like 120. The
-whole day plays out in a couple of minutes with fake visitors, so you can
-watch the window boundaries, the plan A/B decision and the deferred layers
-behave before any of it matters.
+THE FLOW FOR ONE DRAWING, DEBUG MODE
+    1. this program starts, tracking's starts
+    2. RRC says READY — capture is armed, a visitor may draw
+    3. tracking sends PATH_READY (a real drawing, or Enter pressed by hand)
+    4. RRC picks a tile (see TILE_SELECT_MODE below) and sends TILE_ASSIGNED
+    5. tracking projects the drawing onto that tile, sends back JOB
+    6. RRC converts and tweens it (sybil/convert.py, sybil/process.py)
+    7. the viewer opens, showing exactly where the arm would go
+    8. Enter runs it — for real if MODE is "execute", pretended if "preview"
+    9. RRC says READY again
 
-    python run_day.py
+That is one interaction. Repeat until the window's visitor cap is reached,
+then MAINTENANCE runs: each of those tiles gets one shifted lane of its
+drawing per remaining layer, then watering; every tile nobody drew on this
+session is watered with its own saved path instead.
 
 SAFETY
 MODE is the only gate between this and a moving robot. Check it before
 running. "preview" never opens a ROS connection at all.
 """
 
-import random
 import sys
 import time as clock
 from datetime import datetime, timedelta
 
-from compas.geometry import Frame, Point
-
-from sybil import config, jobs, schedule, tiles
+from sybil import config, pipeline, schedule, tiles
+from sybil.tiles import save_drawn_path
 from sybil.executor import PreviewSession, RobotSession, ToolpathExecutor
-from sybil.link import Link, LinkError, geometry_from_job
-from sybil import pipeline
 from sybil.jobs import Job, JobKind, JobStore, new_job_id
+from sybil.link import Link, LinkError, geometry_from_job
 from sybil.schedule import DayMode, Phase, Plan, Schedule, WindowState
 from sybil.toolpath import Toolpath
 
@@ -52,105 +59,76 @@ from sybil.toolpath import Toolpath
 DEBUG_MODE = True
 # THE ONE SWITCH. True = sit-and-watch mode:
 #
-#   - the viewer opens before EVERY toolpath, so you see where the
-#     arm would go before it goes there
+#   - the viewer opens before EVERY toolpath, so you see where the arm
+#     would go before it goes there
 #   - the robot waits for you to press Enter before EVERY toolpath
 #   - nothing happens that you did not agree to
 #
-# This is how you test with the real arm: sit there, look at each path,
-# press Enter. It is also how you check the pipeline without a robot.
+# False = unattended. No viewer, no waiting. What the exhibition uses.
 #
-# False = unattended. No viewer, no waiting, the day just runs. This is
-# what the exhibition uses — nobody is standing there to press Enter.
-#
-# It overrides the three gate settings in sybil/pipeline.py, so this is the
-# only place you need to change.
+# Overrides the gate settings in sybil/pipeline.py — this is the only place
+# you need to change.
 
 MODE = "preview"
 # "preview"  Nothing connects to the robot. Every move is printed and
 #            timed. Safe to run anywhere, any time.
-# "execute"  Connects to ROS and moves the real arm. Everything below is
-#            then real.
+# "execute"  Connects to ROS and moves the real arm.
 
 # --- What to run ---------------------------------------------------------
 
 RUN_ONLY = "interaction"
-# Which part of the day to run. Testing one part at a time is much easier
-# than watching for a fault somewhere inside eight hours.
-#
-# "day"           the whole thing, start to finish. Do this once the parts
-#                 below all work, to check they join up properly.
-#
-# "interaction"   one interaction window only. Visitors draw, the robot
-#                 sprays layer 1. Stops when the window closes or the cap is
-#                 reached. This is the part that needs the tracking program.
-#
-# "maintenance"   one maintenance window only: layers 2, 3, 4 on the
-#                 drawings already on disk, then watering. Needs an
-#                 interaction run first, so there is something to work on.
-#
-# "rotation"      the watering rotation only, once, over every tile. What
-#                 happens before opening and after closing.
+# "day"           the whole thing, start to finish.
+# "interaction"   one interaction window only. Needs tracking running.
+# "maintenance"   one maintenance window only, on whatever is on disk from
+#                 an interaction run.
+# "rotation"      the watering rotation only, once, over every tile.
 
-# --- Time ----------------------------------------------------------------
+# --- Time ------------------------------------------------------------------
 
 FAST_FORWARD = 120
 # How many times faster than real time the CLOCK runs.
-#   1   = real time. Windows last their real 30 and 90 minutes. This is what
-#         you want when testing against the tracking program, because its
-#         waits are in real seconds — at any higher speed a window closes
-#         before tracking has finished answering.
-#   120 = a whole day in about five minutes. For checking the shape of a day
-#         on its own, with no tracking program attached.
-# Ignored when MODE is "execute" — a real day runs at real speed.
-
-PREVIEW_MOTION_SPEED = 60
-# How many times faster than real time the PREVIEW ROBOT moves.
-# Nothing actually moves in preview, so there is no reason to sit through a
-# five minute spray. This is separate from FAST_FORWARD on purpose: the
-# robot can be fast while the clock stays real.
-#   1  = sleep for as long as the motion would really take.
-#   60 = motions finish more or less instantly.
+#   1   = real time — required when testing against tracking, since its
+#         waits are in real seconds.
+#   120 = a whole day in a few minutes, for checking the day's shape alone.
 # Ignored when MODE is "execute".
 
-START_AT = "10:00"
-# Where in the day to begin, as "HH:MM".
-# None in preview mode = start at DAY_START and play the whole day through.
-# None in execute mode = start at the real time of day, which is what you
-#                        want when actually running the exhibition.
-# Set it to "12:20" to jump straight to a maintenance window for testing.
+PREVIEW_MOTION_SPEED = 60
+# How many times faster than real time the PREVIEW ROBOT moves. Separate
+# from FAST_FORWARD: the clock can run at real speed while fake motions
+# still finish instantly. Ignored when MODE is "execute".
 
-# --- What kind of day ----------------------------------------------------
+START_AT = "10:00"
+# Where in the day to begin, as "HH:MM". None in preview = play the whole
+# day from the start. None in execute = start at the real time of day.
 
 DAY_MODE = "substrate"
-# "substrate"  the normal day: visitors draw, four layers, then watering
-# "water"      a rest day: visitors still draw, but the robot traces their
-#              line with water. One pass, no layers.
-# Overrides DAY_MODE in schedule.py so you can set it here without editing
-# two files.
-
-# --- Where drawings come from --------------------------------------------
-
-PATH_SOURCE = "zmq"
-# "fake"   made-up drawings appear on their own, for testing without the
-#          camera or the tracking program. Uses FAKE_* below.
-# "zmq"    real drawings arrive from the tracking program over a socket.
-#          Start the tracking side too:  python send_path.py
-# they should never be fake but always come from zmq, except for when we use one that is pre-saved and created before the exhibiton manually in rhino. 
-
-FAKE_DRAW_EVERY_S = 200.0
-# In "fake" mode, roughly how often a visitor turns up during an interaction
-# window. Lower = a busier window that hits the cap sooner.
-
-FAKE_PATH_LENGTH_MM = 1500.0
-# How long a made-up drawing is. Matches the 1500 mm the material estimate
-# was based on.
-
-# --- Logging -------------------------------------------------------------
+# "substrate"  the normal day: visitors draw, layered, then watering.
+# "water"      a rest day: visitors still draw, but every pass is water.
+# Overrides DAY_MODE in schedule.py.
 
 SHOW_CLOCK = True
-# True = every line is stamped with the simulated time of day. Makes it easy
-# to see where a window boundary fell.
+# True = every log line is stamped with the simulated time of day.
+
+# --- Which tile a drawing lands on ----------------------------------------
+
+TILE_SELECT_MODE = "auto"
+# "auto"             pick whichever A tile has had the least substrate
+#                    today. Spreads drawings across the surface on its own.
+# "fixed"            always use FIXED_TILE_ID below, every single time. For
+#                    testing one tile repeatedly without the selector
+#                    moving around.
+# "start_then_auto"  the very FIRST interaction of this run uses
+#                    START_TILE_ID, then every one after that falls back to
+#                    normal "auto" selection. Matches how the real
+#                    exhibition should behave on session 1: start on a
+#                    known tile, then let the selector take over.
+
+FIXED_TILE_ID = "tile_001"
+# Used only when TILE_SELECT_MODE is "fixed".
+
+START_TILE_ID = "tile_012"
+# Used only when TILE_SELECT_MODE is "start_then_auto" — the one tile the
+# very first interaction lands on.
 
 # ==========================================================================
 
@@ -173,8 +151,6 @@ class DayClock:
         return self.started_day + timedelta(seconds=elapsed)
 
     def sleep(self, seconds):
-        """Wait, in day-time seconds. At speed 120 a five minute wait takes
-        two and a half real seconds."""
         clock.sleep(max(0.0, seconds / self.speed))
 
     def stamp(self):
@@ -191,9 +167,6 @@ class DayRunner:
         self.store = JobStore()
         self.window_state = WindowState()
 
-        # Default to the beginning of the day rather than the real clock, so
-        # a preview run plays the whole day through instead of dropping into
-        # the middle of whatever window it happens to be right now.
         if START_AT:
             hour, minute = (int(x) for x in START_AT.split(":"))
         elif MODE == "preview":
@@ -213,9 +186,21 @@ class DayRunner:
         self.executor = None
         self.link = None
         self.pending_tile = None
-        self.pending_job_id = None
         self.last_action_at = self.clock.now()
         self.phase = None
+
+        # When testing one part in isolation, the window number is fixed for
+        # the whole test rather than recomputed from the wall clock. Without
+        # this, a debugging session that takes real minutes between button
+        # presses walks straight through window boundaries mid-test — new
+        # banners, the visitor count resetting to 0/4 — as if hours had
+        # passed, purely because they did in real time while you were
+        # reading a prompt. None of that should happen while testing.
+        self.forced_window = None
+
+        # For TILE_SELECT_MODE == "start_then_auto": True once the very
+        # first interaction of this run has consumed START_TILE_ID.
+        self.start_tile_used = False
 
     # -- logging ----------------------------------------------------------
 
@@ -229,114 +214,36 @@ class DayRunner:
         self.log(message)
         self.log("=" * 60)
 
-    # -- paths ------------------------------------------------------------
-
-    def fake_drawing(self):
-        """A made-up visitor drawing, in place of the camera.
-
-        A gentle arc across the net, in a random spot, so successive
-        drawings do not all land on top of each other.
-        """
-        from sybil.net import net as get_net
-
-        surface = get_net()
-        low, high = surface.bounds()
-
-        x = random.uniform(low[0] + 500, high[0] - 500)
-        z = random.uniform(low[2] + 500, high[2] - 500)
-        span = FAKE_PATH_LENGTH_MM
-
-        points = []
-        steps = 15
-        for i in range(steps + 1):
-            t = i / float(steps)
-            points.append(Point(
-                x + (t - 0.5) * span,
-                (low[1] + high[1]) / 2.0,
-                z + 120.0 * (0.5 - abs(t - 0.5)) * 2,
-            ))
-
-        frames = [Frame(surface.project(p, 200.0), [1, 0, 0], [0, 1, 0])
-                  for p in points]
-        return Toolpath(frames)
-
-    def toolpath_for(self, job):
-        """Rebuild a Toolpath from a stored job."""
-        return Toolpath(job.frames, tile_id=job.tile_id, job_id=job.job_id)
-
-    def await_drawing(self):
-        """Wait for a visitor to draw, over the link.
-
-        The full exchange lives here:
-            PATH_READY arrives -> pick a tile -> TILE_ASSIGNED goes out
-            -> JOB comes back with the path -> build a Toolpath
-
-        Returns None if nothing arrived, or if the path never came back.
-        Either way the day loop simply carries on.
-        """
-        self.announce("idle")
-
-        ready = self.link.poll_path_ready()
-        if ready is None:
-            return None
-
-        self.log("a drawing arrived — {}".format(ready.get("job_id")))
-
-        job_id = ready.get("job_id")
-        if not job_id:
-            self.log("a drawing arrived with no job id — ignored", 1)
-            return None
-
-        tile = self.pick_a_tile()
-        if tile is None:
-            self.log("no A tile available — holding", 1)
-            self.announce("holding", force=True)
-            return None
-
-        material = ("substrate" if self.day_mode is DayMode.SUBSTRATE
-                    else "water")
-        self.link.tile_assigned(job_id, tile.id, material)
-        self.announce("awaiting_job", force=True)
-
-        job = self.link.wait_for_job(job_id)
-        if job is None:
-            self.log("the path never came back — giving up on this one", 1)
-            return None
-
-        # Tracking has projected the drawing onto the tile and written a
-        # json. Find it — this refuses rather than inventing geometry.
-        try:
-            path_data, path_file, points = geometry_from_job(job)
-        except LinkError as error:
-            self.log("REFUSED — {}".format(error), 1)
-            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
-            return None
-
-        # 301 converts to COMPAS, 302 tweens it into the robot's reach.
-        try:
-            toolpath = pipeline.toolpath_from_projected(
-                path_data=path_data, path_file=path_file, points=points,
-                tile_id=tile.id)
-        except Exception as error:
-            self.log("pipeline failed — {}".format(error), 1)
-            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
-            return None
-
-        toolpath.tile_id = tile.id
-        toolpath.job_id = job_id
-
-        self.pending_job_id = job_id
-        self.pending_tile = tile
-        return toolpath
-
     # -- tile choice ------------------------------------------------------
 
     def pick_a_tile(self):
-        """An A tile that has not had too much substrate today.
+        """Which A tile a new drawing goes on.
 
-        Every day starts from a clean surface, so this only has to look at
-        today — no long-term occupancy to track.
+        "fixed" always returns the same tile. "start_then_auto" returns
+        START_TILE_ID exactly once — the first interaction of this run —
+        then behaves like "auto" for every one after. "auto" spreads
+        drawings across whichever A tile has had the least substrate today
+        — every day starts from a clean surface, so only today matters.
         """
+        if TILE_SELECT_MODE == "fixed":
+            tile = self.tiles.get(FIXED_TILE_ID)
+            if tile is None:
+                self.log("FIXED_TILE_ID {!r} does not exist".format(FIXED_TILE_ID))
+            return tile
+
+        if TILE_SELECT_MODE == "start_then_auto" and not self.start_tile_used:
+            # Only one attempt at the start tile, ever — whether it worked
+            # or not — or a missing START_TILE_ID would print this warning
+            # and retry on every single drawing for the rest of the run.
+            self.start_tile_used = True
+            tile = self.tiles.get(START_TILE_ID)
+            if tile is None:
+                self.log("START_TILE_ID {!r} does not exist — falling back "
+                         "to auto for this and every drawing after".format(
+                             START_TILE_ID))
+            else:
+                return tile
+
         candidates = self.tiles.a_tiles
         if not candidates:
             return None
@@ -349,14 +256,10 @@ class DayRunner:
         candidates.sort(key=lambda t: used.get(t.id, 0))
         return candidates[0]
 
-    def pick_driest_tile(self):
-        """Whichever tile has gone longest without water.
-
-        Used for idle work. Picking by substrate count instead would keep
-        choosing the same tile all afternoon, because idle waterings do not
-        add substrate.
-        """
-        candidates = self.tiles.tiles
+    def pick_driest_tile(self, candidates=None):
+        """Whichever tile has gone longest without water. Used for idle
+        work and for spreading the rotation out sensibly."""
+        candidates = self.tiles.tiles if candidates is None else candidates
         if not candidates:
             return None
 
@@ -366,40 +269,183 @@ class DayRunner:
                 last_watered[job.tile_id] = max(
                     last_watered.get(job.tile_id, ""), job.created)
 
-        # Tiles never watered today come first, then oldest first.
-        candidates.sort(key=lambda t: last_watered.get(t.id, ""))
+        candidates = sorted(candidates, key=lambda t: last_watered.get(t.id, ""))
         return candidates[0]
 
-    def announce(self, state, force=False):
-        """Tell the tracking program what the robot is doing.
+    def watering_path_for(self, tile):
+        """The path a tile is watered with when nothing was drawn on it
+        this session — its own pre-authored path, A or B alike."""
+        if not tile.has_path:
+            return None
+        return Toolpath.from_json(tile.path_file)
 
-        This drives the capture interlock: a visitor cannot draw while the
-        arm is moving, so tracking needs to know the moment it starts.
-        """
+    def selected_tile_ids(self):
+        """Which tiles have a drawn job on disk today — the ones that get
+        the normal maintenance treatment rather than a watering-only pass."""
+        return {j.tile_id for j in self.store.all()
+                if j.kind in (JobKind.A_SUBSTRATE, JobKind.A_WATER)}
+
+    # -- the link -----------------------------------------------------------
+
+    def announce(self, state, force=False):
+        """Tell tracking what the robot is doing. Drives the capture
+        interlock on the other side."""
         if self.link is None:
             return
         window = self.schedule.window_number(self.clock.now())
-        self.link.state(
-            state, force=force,
-            window=window,
-            used=self.window_state.used,
-            cap=self.window_state.cap,
-        )
+        self.link.state(state, force=force, window=window,
+                        used=self.window_state.used, cap=self.window_state.cap)
 
-    # -- running one piece of work ----------------------------------------
+    def debug_step(self, stage, detail=""):
+        """One inspection pause per meaningful stage of the pipeline —
+        drawing received, tile chosen, path projected, converted, tweened —
+        distinct from pipeline.gate()'s viewer+confirm, which is the LAST
+        step, right before something would actually run on the robot.
+
+        Only pauses when DEBUG_MODE is on. Enter only, nothing to skip —
+        these are "I looked at it" pauses, not "should this run" gates.
+        """
+        if not DEBUG_MODE:
+            return
+        print(flush=True)
+        print("  · {}{}".format(
+            stage, "  —  {}".format(detail) if detail else ""), flush=True)
+        input("    [Enter to continue] ")
+
+    def say_ready(self):
+        """A clear, unmissable banner marking the moment capture opens
+        again — maintenance just finished, a spray just finished, or the
+        day just started. This is the "it's your move, go to tracking and
+        press Enter" signal."""
+        used = self.window_state.used
+        cap = self.window_state.cap
+        print(flush=True)
+        print("  ┌" + "─" * 46 + "┐", flush=True)
+        print("  │  ●  READY — waiting for a drawing{}│".format(
+            "  ({}/{})".format(used, cap).ljust(11)), flush=True)
+        print("  └" + "─" * 46 + "┘", flush=True)
+        self.announce("idle", force=True)
+
+    def await_drawing(self):
+        """One full exchange: PATH_READY in, TILE_ASSIGNED out, JOB back,
+        converted, tweened. Returns a Toolpath, or None if nothing arrived
+        or the round trip failed — either way the loop carries on.
+
+        In DEBUG_MODE this pauses after every real stage — nothing here is
+        skipped or reordered to make the pausing work, the same convert()
+        and process() calls run exactly as they would unattended. The only
+        difference is a debug_step() between them.
+        """
+        ready = self.link.poll_path_ready()
+        if ready is None:
+            return None
+
+        job_id = ready.get("job_id")
+        if not job_id:
+            self.log("a drawing arrived with no job id — ignored")
+            return None
+
+        self.log("a drawing arrived — {}".format(job_id))
+        self.debug_step("drawing received from tracking", job_id)
+
+        tile = self.pick_a_tile()
+        if tile is None:
+            self.log("no A tile available — holding", 1)
+            self.announce("holding", force=True)
+            return None
+
+        self.debug_step("tile selected", "{}  (mode: {})".format(
+            tile.id, TILE_SELECT_MODE))
+
+        material = "substrate" if self.day_mode is DayMode.SUBSTRATE else "water"
+        self.link.tile_assigned(job_id, tile.id, material)
+        self.announce("awaiting_job", force=True)
+
+        job_msg = self.link.wait_for_job(job_id)
+        if job_msg is None:
+            self.log("the path never came back — giving up on this one", 1)
+            return None
+
+        try:
+            path_data, path_file, points = geometry_from_job(job_msg)
+        except LinkError as error:
+            self.log("REFUSED — {}".format(error), 1)
+            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
+            return None
+
+        self.debug_step("path projected by tracking, received here",
+                        "onto {}".format(tile.id))
+
+        # From here on this is convert() + process() run directly — the
+        # same two calls pipeline.toolpath_from_projected() makes — so a
+        # debug_step can sit between them. Nothing about the geometry
+        # changes; only the pausing is added.
+        try:
+            from sybil.convert import convert
+            from sybil.process import process as process_geometry
+
+            strokes, full_data = pipeline._strokes_from(
+                path_data=path_data, path_file=path_file, points=points)
+
+            if pipeline.SAVE_TO_DISK:
+                name, _ = pipeline.save_capture(full_data, tile_id=tile.id)
+            else:
+                name = pipeline._timestamp()
+
+            frames = convert(strokes)
+            pipeline._save_compas(frames, name, tile.id)
+            self.debug_step("converted to COMPAS frames",
+                            "{} frames".format(len(frames)))
+
+            tweened, processed_path = process_geometry(frames, name, tile_id=tile.id)
+            self.debug_step("tweened into the robot's reach",
+                            "{} frames -> {}".format(len(tweened), processed_path.name))
+
+            toolpath = Toolpath(tweened, tile_id=tile.id)
+
+        except Exception as error:
+            self.log("pipeline failed — {}".format(error), 1)
+            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
+            return None
+
+        toolpath.job_id = job_id
+        self.pending_tile = tile
+        return toolpath
+
+    # -- running one piece of work ------------------------------------------
 
     def run_job(self, job, layer=None):
         """Spray one layer of one job, or water it.
 
-        Everything the robot does in a day comes through here, so aborts,
-        timing and job records are handled in one place rather than three.
+        LAYER 1 sprays the base path once, exactly as drawn — that is the
+        live pass, in front of the visitor.
+
+        LAYER 2, 3, 4 each spray ONE shifted lane — lane (layer - 1) — not
+        every lane at once. Lane 0 is the unshifted original, so layer 2
+        uses lane 1, layer 3 uses lane 2, and so on.
         """
-        toolpath = self.toolpath_for(job)
+        base = Toolpath(job.frames, tile_id=job.tile_id, job_id=job.job_id)
         is_water = job.kind.is_water or layer == "water"
 
-        label = "{} layer {}".format(job.job_id, layer)
+        what = "watering" if is_water else "layer {}".format(layer)
+        label = "{} on {} ({})".format(what, job.tile_id, job.source)
         is_rotation = job.source in ("tile_path", "idle")
-        if not pipeline.gate(toolpath, label=label, is_rotation=is_rotation):
+
+        # The path actually about to run — NOT base. base is the unshifted
+        # original; layers 2+ run a shifted lane, watering runs the
+        # standoff pull-back. The viewer has to show the real thing that
+        # is about to happen, not the starting point it was built from.
+        if is_water:
+            to_run = base.with_standoff()
+        else:
+            lane_index = 0 if layer == 1 else layer - 1
+            lanes = base.lanes()
+            to_run = lanes[min(lane_index, len(lanes) - 1)]
+
+        self.debug_step("toolpath ready to run", "{} frames, {:.0f} mm".format(
+            len(to_run), to_run.length))
+
+        if not pipeline.gate(to_run, label=label, is_rotation=is_rotation):
             self.log("skipped by request", 1)
             return False
 
@@ -407,167 +453,129 @@ class DayRunner:
 
         try:
             if is_water:
-                path = toolpath.with_standoff()
-                spray = self.day_mode is DayMode.SUBSTRATE or True
-                seconds = self.executor.execute(path, spray=spray, kind="water")
+                seconds = self.executor.execute(to_run, spray=True, kind="water")
                 job.record_water()
                 self.log("watered {} on {}".format(job.job_id, job.tile_id), 1)
             else:
-                lanes = (toolpath.lanes() if job.kind.uses_lanes else [toolpath])
-                seconds = 0.0
-                for index, lane in enumerate(lanes):
-                    seconds += self.executor.execute(lane, kind="spray")
+                seconds = self.executor.execute(to_run, kind="spray")
                 job.record_layer(layer, duration_s=seconds)
-                self.log("layer {} on {} ({} lane(s), {:.0f} s)".format(
-                    layer, job.job_id, len(lanes), seconds), 1)
+                self.log("layer {} on {} (lane {}, {:.0f} s)".format(
+                    layer, job.job_id, lane_index, seconds), 1)
 
             self.store.save(job)
             self.last_action_at = self.clock.now()
             if self.link is not None:
-                self.link.done(job.job_id, job.tile_id, layer=layer,
-                               duration_s=seconds)
-            self.announce("idle", force=True)
+                self.link.done(job.job_id, job.tile_id, layer=layer, duration_s=seconds)
+            self.say_ready()
             return True
 
         except KeyboardInterrupt:
             raise
         except Exception as error:
-            # An abort must still be recorded, or the job silently looks
-            # unfinished forever and the last window keeps retrying it.
             job.record_abort(str(error), layer=layer)
             self.store.save(job)
             self.log("ABORTED {} — {}".format(job.job_id, error), 1)
             if self.link is not None:
                 self.link.done(job.job_id, job.tile_id, layer=layer,
                                aborted=True, reason=str(error))
-            self.announce("idle", force=True)
+            self.say_ready()
             return False
+
+    def water_tile(self, tile, source="tile_path", window=0):
+        """Water a tile with its own saved path. Used by the rotation, by
+        maintenance for untouched tiles, and by idle."""
+        path = self.watering_path_for(tile)
+        if path is None:
+            self.log("{} has no watering path — skipped".format(tile.id), 1)
+            return False
+
+        job = Job(job_id=new_job_id(window), tile_id=tile.id,
+                  kind=JobKind.B_WATER, frames=path.frames,
+                  window=window, source=source)
+        self.store.save(job)
+        return self.run_job(job, layer="water")
 
     # -- phases -----------------------------------------------------------
 
     def do_rotation(self, label):
-        """Water every tile, once. Morning and evening."""
+        """Water every tile, once, using its own path. Morning and evening."""
         self.banner(label)
         every = self.tiles.tiles
         self.log("{} tile(s) to water".format(len(every)))
 
-        # The evening rotation runs after the day's hard stop, so there is no
-        # phase left to fit inside. Only the morning one is time boxed.
         time_boxed = self.schedule.phase(self.clock.now()) is Phase.MORNING_WATER
 
         for tile in every:
             if time_boxed and not self.schedule.fits(
                     schedule.current_estimates()[1], now=self.clock.now()):
-                self.log("out of time — {} tile(s) not watered".format(
-                    len(every) - every.index(tile)), 1)
+                remaining = len(every) - every.index(tile)
+                self.log("out of time — {} tile(s) not watered".format(remaining), 1)
                 break
-
-            path = self.tile_watering_path(tile)
-            if path is None:
-                self.log("{} has no path to water along — skipped".format(tile.id), 1)
-                continue
-
-            job = Job(job_id=new_job_id(0), tile_id=tile.id,
-                      kind=JobKind.B_WATER, frames=path.frames,
-                      window=0, source="tile_path")
-            self.store.save(job)
-            self.run_job(job, layer="water")
-
-    def tile_watering_path(self, tile):
-        """The path a tile is watered along.
-
-        B tiles use the Grasshopper toolpath they were substrate-sprayed
-        with before the exhibition. A tiles use whatever has been drawn on
-        them, or nothing if they are still bare.
-        """
-        if tile.is_b and tile.has_path:
-            return Toolpath.from_json(tile.path_file)
-
-        for job in reversed(self.store.all()):
-            if job.tile_id == tile.id and job.frames:
-                return Toolpath(job.frames, tile_id=tile.id)
-        return None
+            self.water_tile(tile, source="tile_path")
 
     def do_interaction(self):
-        """Visitors draw. Each drawing is sprayed immediately, layer 1 only."""
-        window = self.schedule.window_number(self.clock.now())
+        """One interaction window: visitors draw, layer 1 sprays live."""
+        window = (self.forced_window if self.forced_window is not None
+                  else self.schedule.window_number(self.clock.now()))
         if self.window_state.sync(window):
             self.banner("INTERACTION WINDOW {} — max {} visitors".format(
                 window, self.window_state.cap))
+            self.say_ready()
 
         if self.window_state.is_full:
             self.clock.sleep(10)
             return
 
-        # In fake mode a visitor turns up every so often. In zmq mode this
-        # is where a PATH_READY message would arrive.
-        if PATH_SOURCE == "fake":
-            self.clock.sleep(random.uniform(FAKE_DRAW_EVERY_S * 0.5,
-                                            FAKE_DRAW_EVERY_S * 1.5))
-            if self.schedule.phase(self.clock.now()) is not Phase.INTERACTION:
-                return
-            drawing = self.fake_drawing()
-        else:
-            drawing = self.await_drawing()
-            if drawing is None:
-                return
-
-        # In zmq mode the tile was already chosen and announced when the
-        # path was requested, so reuse it rather than picking a second time.
-        tile = getattr(self, "pending_tile", None) or self.pick_a_tile()
-        self.pending_tile = None
-        if tile is None:
-            self.log("no A tile available — holding", 1)
-            self.announce("holding", force=True)
-            self.clock.sleep(30)
+        drawing = self.await_drawing()
+        if drawing is None:
             return
+
+        tile = self.pending_tile
+        self.pending_tile = None
 
         kind = (JobKind.A_SUBSTRATE if self.day_mode is DayMode.SUBSTRATE
                 else JobKind.A_WATER)
-
-        job = Job(job_id=new_job_id(window), tile_id=tile.id, kind=kind,
+        job = Job(job_id=drawing.job_id, tile_id=tile.id, kind=kind,
                   frames=drawing.frames, window=window, source="drawn")
         self.store.save(job)
 
-        self.log("visitor {} of {} drew — tile {}".format(
+        self.log("● drawing received — visitor {} of {}, tile {}".format(
             self.window_state.used + 1, self.window_state.cap, tile.id))
 
-        if kind is JobKind.A_SUBSTRATE:
-            self.run_job(job, layer=1)
-        else:
-            self.run_job(job, layer="water")
-
+        ok = self.run_job(job, layer=(1 if kind is JobKind.A_SUBSTRATE else "water"))
+        if ok:
+            # This drawing is now what the tile waters with, until a newer
+            # one replaces it. A failed or skipped spray must not overwrite
+            # a perfectly good earlier path, hence the ok check.
+            save_drawn_path(tile, job.frames)
         self.window_state.record(job.job_id)
 
     def do_maintenance(self):
-        """Layers 2, 3, 4 on this window's drawings, then all the watering."""
         window = self.schedule.window_number(self.clock.now())
 
         if self.phase is not Phase.MAINTENANCE:
-            self.banner("MAINTENANCE WINDOW {}".format(window))
+            self.banner("MAINTENANCE WINDOW {}  —  no drawing needed, sit back".format(window))
 
-            a_jobs = self.store.needing_layers(window=window)
-            b_tiles = self.tiles.b_tiles_for_window(window)
+            selected = self.selected_tile_ids()
+            due = self.store.needing_layers(window=window)
+            untouched = self.tiles.unselected(selected)
 
-            plan = self.schedule.plan_for(len(a_jobs), len(b_tiles),
+            plan = self.schedule.plan_for(len(due), len(untouched),
                                           now=self.clock.now())
-            self.log("{} drawing(s), {} B tile(s) — plan {}".format(
-                len(a_jobs), len(b_tiles), plan.value.upper()))
+            self.log("{} drawing(s) to continue, {} tile(s) watering only — plan {}".format(
+                len(due), len(untouched), plan.value.upper()))
             if plan is Plan.SHORT:
                 self.log("layer 4 will be deferred to the last window", 1)
 
-            self.run_maintenance(window, plan)
+            self.run_maintenance(window, plan, untouched)
             return
 
         self.idle()
 
-    def run_maintenance(self, window, plan):
-        """Round robin: every job gets layer 2, then every job gets layer 3.
-
-        Doing it this way rather than finishing one job at a time gives each
-        layer time to dry before the next one lands on it, without any
-        explicit waiting.
-        """
+    def run_maintenance(self, window, plan, untouched_tiles):
+        """Selected tiles get their remaining layers, one shifted lane each,
+        then watering. Every other tile — A or B — gets watered once with
+        its own saved path."""
         for layer in plan.layers:
             due = [j for j in self.store.needing_layers(window=window)
                    if j.next_layer == layer]
@@ -585,28 +593,15 @@ class DayRunner:
                     continue
                 self.run_job(job, layer=layer)
 
-        # Watering always runs last, so the air setting changes once.
-        self.log("watering")
+        self.log("watering — drawn tiles")
         for job in self.store.needing_water(window=window):
             self.run_job(job, layer="water")
 
-        for tile in self.tiles.b_tiles_for_window(window):
-            path = self.tile_watering_path(tile)
-            if path is None:
-                continue
-            job = Job(job_id=new_job_id(window), tile_id=tile.id,
-                      kind=JobKind.B_WATER, frames=path.frames,
-                      window=window, source="tile_path")
-            self.store.save(job)
-            self.run_job(job, layer="water")
+        self.log("watering — {} untouched tile(s)".format(len(untouched_tiles)))
+        for tile in untouched_tiles:
+            self.water_tile(tile, source="tile_path", window=window)
 
-        # The last window has nothing after it, so it sweeps up whatever
-        # earlier windows ran out of time for.
         if window == len(self.schedule.windows):
-            # Every job still owing a layer, from any window — not only the
-            # ones explicitly deferred. A short plan does not mark layer 4
-            # as deferred, it simply never does it, so those jobs would
-            # otherwise sit unfinished while the robot idled.
             backlog = self.store.needing_layers()
             if backlog:
                 self.log("clearing backlog — {} job(s) still owed a layer".format(
@@ -623,85 +618,71 @@ class DayRunner:
                             break
 
     def idle(self):
-        """Nothing to do. Keep the arm moving so the piece does not look
-        broken, but not too eagerly."""
+        """Nothing to do. Water the driest tile, not too eagerly, never
+        substrate."""
         quiet = (self.clock.now() - self.last_action_at).total_seconds()
         if quiet < schedule.IDLE_TIMEOUT_S:
             self.clock.sleep(15)
             return
 
-        action = schedule.idle_action_for(self.day_mode)
-        if action == "none":
-            self.clock.sleep(30)
-            return
-
         tile = self.pick_driest_tile()
-        path = self.tile_watering_path(tile) if tile else None
-        if path is None:
+        if tile is None:
             self.clock.sleep(30)
             return
 
-        self.log("idle — {} on {}".format(action, tile.id))
-        job = Job(job_id=new_job_id(0), tile_id=tile.id,
-                  kind=JobKind.B_WATER, frames=path.frames,
-                  window=0, source="idle")
-        self.store.save(job)
-        self.run_job(job, layer="water")
+        self.log("idle — watering {}".format(tile.id))
+        self.water_tile(tile, source="idle")
 
-    # -- the loop ---------------------------------------------------------
+    # -- running one part on its own ----------------------------------------
 
     def run_part(self):
-        """Run one part of the day on its own, then stop.
-
-        Each part is the SAME code the full day uses — not a copy — so
-        anything that works here works there.
-        """
         if RUN_ONLY == "rotation":
             self.do_rotation("WATERING ROTATION")
             return
 
         if RUN_ONLY == "interaction":
             window = self.schedule.window_number(self.clock.now()) or 1
+            self.forced_window = window
             self.window_state.sync(window)
             self.banner("INTERACTION WINDOW {} — max {} visitors".format(
                 window, self.window_state.cap))
-            self.log("waiting for drawings. Ctrl+C to stop.")
+            self.say_ready()
+            self.log("Take your time. No clock running — this stops only when")
+            self.log("the cap is reached or you press Ctrl+C.")
 
+            # Testing one part in isolation, not the schedule as a whole — so
+            # the real 30-minute window boundary does not apply here. Only
+            # RUN_ONLY == "day" respects it. Nothing to race against.
             while not self.window_state.is_full:
-                if self.schedule.phase(self.clock.now()) is not Phase.INTERACTION:
-                    self.log("the window closed")
-                    break
                 self.do_interaction()
 
-            if self.window_state.is_full:
-                self.log("window full — {} drawing(s) done".format(
-                    self.window_state.used))
+            self.log("window full — {} drawing(s) done".format(self.window_state.used))
             return
 
         if RUN_ONLY == "maintenance":
             window = self.schedule.window_number(self.clock.now()) or 1
-            jobs_due = self.store.needing_layers()
-            water_due = self.store.needing_water()
+            selected = self.selected_tile_ids()
+            due = self.store.needing_layers()
+            untouched = self.tiles.unselected(selected)
 
-            if not jobs_due and not water_due:
+            if not due and not self.store.needing_water():
                 self.banner("NOTHING TO MAINTAIN")
                 self.log("No drawings on disk for today.")
-                self.log("Run RUN_ONLY = \"interaction\" first, so there is")
-                self.log("something for this to work on.")
+                self.log("Run RUN_ONLY = \"interaction\" first.")
                 return
 
             self.banner("MAINTENANCE WINDOW {}".format(window))
-            b_tiles = self.tiles.b_tiles_for_window(window)
-            plan = self.schedule.plan_for(len(jobs_due), len(b_tiles),
-                                          now=self.clock.now())
-            self.log("{} drawing(s), {} B tile(s) — plan {}".format(
-                len(jobs_due), len(b_tiles), plan.value.upper()))
-            self.run_maintenance(window, plan)
+            plan = self.schedule.plan_for(len(due), len(untouched), now=self.clock.now())
+            self.log("{} drawing(s), {} untouched tile(s) — plan {}".format(
+                len(due), len(untouched), plan.value.upper()))
+            self.run_maintenance(window, plan, untouched)
             return
 
         raise ValueError(
             "RUN_ONLY must be day, interaction, maintenance or rotation — "
             "not {!r}".format(RUN_ONLY))
+
+    # -- the loop ---------------------------------------------------------
 
     def run(self):
         self.banner("SYBIL — {} day, {} mode".format(
@@ -710,28 +691,24 @@ class DayRunner:
         print()
         self.tiles.describe()
 
-        # The preview session must run at the same speed as the day clock,
-        # or a fast-forwarded day still spends real minutes on every spray.
         if MODE == "preview":
-            session = PreviewSession(
-                time_scale=1.0 / max(1.0, float(PREVIEW_MOTION_SPEED)))
+            session = PreviewSession(time_scale=1.0 / max(1.0, float(PREVIEW_MOTION_SPEED)))
         else:
             session = RobotSession()
 
-        if PATH_SOURCE == "zmq":
-            self.link = Link()
-            self.link.__enter__()
+        self.link = Link()
+        self.link.__enter__()
 
         with session:
             self.session = session
             self.executor = ToolpathExecutor(session)
             self.executor.setup()
+            self.say_ready()
 
             if RUN_ONLY != "day":
                 self.run_part()
-                if self.link is not None:
-                    self.link.__exit__(None, None, None)
-                    self.link = None
+                self.link.__exit__(None, None, None)
+                self.link = None
                 self.finish()
                 return
 
@@ -745,9 +722,6 @@ class DayRunner:
                 if phase is Phase.CLOSED:
                     if evening_done:
                         break
-                    # With a hard stop set, the day goes straight from the
-                    # last maintenance window to CLOSED. The evening
-                    # watering still has to happen, so it runs here.
                     if morning_done:
                         self.do_rotation("EVENING WATERING")
                         evening_done = True
@@ -777,10 +751,7 @@ class DayRunner:
                 else:
                     self.clock.sleep(60)
 
-                # A drawing can arrive at any time, including outside an
-                # interaction window. Answer it rather than letting tracking
-                # sit there timing out with no idea why.
-                if self.link is not None and phase is not Phase.INTERACTION:
+                if phase is not Phase.INTERACTION:
                     stray = self.link.poll_path_ready()
                     if stray is not None:
                         self.log("a drawing arrived during {} — not accepting "
@@ -789,37 +760,31 @@ class DayRunner:
 
                 self.phase = phase
 
-        if self.link is not None:
-            self.link.__exit__(None, None, None)
-            self.link = None
-
+        self.link.__exit__(None, None, None)
+        self.link = None
         self.finish()
 
     def finish(self):
-        self.banner("DAY COMPLETE")
+        label = {
+            "day": "DAY COMPLETE",
+            "interaction": "INTERACTION WINDOW FINISHED",
+            "maintenance": "MAINTENANCE WINDOW FINISHED",
+            "rotation": "ROTATION FINISHED",
+        }.get(RUN_ONLY, "FINISHED")
+        self.banner(label)
         self.store.summary()
         print()
         schedule.timings().describe()
 
 
 def apply_debug_mode():
-    """Turn DEBUG_MODE into the individual gate settings.
-
-    Keeping them in one place means there is no way to leave the viewer on
-    by accident on opening morning, or to forget to turn it on for a first
-    robot test.
-    """
     pipeline.SHOW_PREVIEW = DEBUG_MODE
     pipeline.CONFIRM_BEFORE_RUN = DEBUG_MODE
     pipeline.PREVIEW_ONLY_FIRST = False
     pipeline.GATE_ROTATION = DEBUG_MODE
-    # Every toolpath, no exceptions. Watering included. The whole point of
-    # debug mode is seeing where the arm would go before it goes there, and a
-    # watering path can be wrong exactly like any other.
 
     if RUN_ONLY != "day":
         print("\nRunning ONE PART only: {}".format(RUN_ONLY.upper()))
-        print("Set RUN_ONLY = \"day\" for the whole thing.")
 
     if DEBUG_MODE:
         print("\n" + "=" * 60)
@@ -828,7 +793,9 @@ def apply_debug_mode():
         print("  The viewer opens before EVERY toolpath.")
         print("  The robot waits for Enter before every toolpath.")
         print("  Press 's' instead of Enter to skip one.")
-        print("  Set DEBUG_MODE = False at the top of main.py to run alone.")
+        print("  Tile selection: {}{}".format(
+            TILE_SELECT_MODE, " ({})".format(FIXED_TILE_ID)
+            if TILE_SELECT_MODE == "fixed" else ""))
         print("=" * 60)
     else:
         print("\nUnattended mode — no viewer, no pauses.")
@@ -845,8 +812,6 @@ def main():
         print("\n*** EXECUTE MODE — the real robot will move. ***")
         print("*** Ctrl+C now if that is not what you want. ***\n")
         clock.sleep(3)
-
-
 
     runner = DayRunner()
     try:

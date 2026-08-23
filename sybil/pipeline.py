@@ -32,7 +32,11 @@ Lives in the RRC repo only:
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime
+
+from pathlib import Path
 
 from sybil import config
 
@@ -126,33 +130,60 @@ def _save_compas(frames, name, tile_id):
 # convert() + process(), then lanes/watering
 # --------------------------------------------------------------------------
 
-def toolpaths_for(path_data, tile_id=None, material="substrate"):
-    """A drawn path in, the toolpaths to actually run out.
+def _strokes_from(path_data=None, path_file=None, points=None):
+    """Whatever geometry a JOB carried, turned into the strokes shape
+    convert() expects. Exactly one of the three arguments is set — see
+    sybil/link.py geometry_from_job(), which is what produces them."""
+    if path_data is not None:
+        strokes = path_data.get("strokes")
+        if not strokes:
+            raise PipelineError(
+                "No 'strokes' in the drawing — nothing to convert. "
+                "Tracking should always send projected strokes."
+            )
+        return strokes, path_data
+
+    if path_file is not None:
+        data = json.loads(Path(path_file).read_text(encoding="utf-8"))
+        strokes = data.get("strokes")
+        if not strokes:
+            raise PipelineError(
+                "No 'strokes' in {} — nothing to convert.".format(path_file)
+            )
+        return strokes, data
+
+    if points:
+        # Bare points, no orientation given. Built as a single stroke with
+        # a level plane at each point — a fallback only, since a JOB is
+        # meant to arrive already projected with real orientations.
+        stroke = [{"plane": {"origin": list(p), "xaxis": [1, 0, 0],
+                             "yaxis": [0, 1, 0]}} for p in points]
+        return [stroke], {"strokes": [stroke]}
+
+    raise PipelineError("No geometry given — need path_data, path_file, or points.")
+
+
+def toolpath_from_projected(path_data=None, path_file=None, points=None,
+                            tile_id=None):
+    """A JOB's geometry in, ONE base Toolpath out — converted and tweened,
+    lanes and watering standoff NOT yet applied.
 
     Runs convert() then process(), in order — the same two steps 301 and
     302 always did, now as direct calls rather than subprocesses.
 
-    Everything after that happens in sybil/toolpath.py, using process()'s
-    own radial-shell math:
-
-        substrate -> several lanes, each a step further out
-        water     -> one pass, pulled back toward the centre
-
-    Returns a list of Toolpath.
+    Deciding how many lanes to spray, and when, is main.py's job: layer 1
+    sprays this base path once, live, while the visitor watches; later
+    layers each spray one shifted lane of it, in maintenance. That decision
+    does not belong here.
     """
     from sybil.convert import convert
     from sybil.process import process
     from sybil.toolpath import Toolpath
 
-    strokes = path_data.get("strokes")
-    if not strokes:
-        raise PipelineError(
-            "No 'strokes' in the drawing — nothing to convert. Tracking "
-            "should always send projected strokes."
-        )
+    strokes, full_data = _strokes_from(path_data, path_file, points)
 
     if SAVE_TO_DISK:
-        name, _ = save_capture(path_data, tile_id=tile_id)
+        name, _ = save_capture(full_data, tile_id=tile_id)
     else:
         name = _timestamp()
 
@@ -164,20 +195,7 @@ def toolpaths_for(path_data, tile_id=None, material="substrate"):
     print("  [pipeline] process — {} frames -> {}".format(
         len(tweened), processed_path.name), flush=True)
 
-    base = Toolpath(tweened, tile_id=tile_id)
-
-    if material == "water":
-        toolpaths = [base.with_standoff()]
-    else:
-        toolpaths = base.lanes()
-
-    for index, toolpath in enumerate(toolpaths):
-        detail = ("lane {} of {}".format(index + 1, len(toolpaths))
-                  if len(toolpaths) > 1 else material)
-        print("  [pipeline] {} — {} frames, {:.0f} mm".format(
-            detail, len(toolpath), toolpath.length), flush=True)
-
-    return toolpaths
+    return Toolpath(tweened, tile_id=tile_id)
 
 
 # --------------------------------------------------------------------------
@@ -185,8 +203,16 @@ def toolpaths_for(path_data, tile_id=None, material="substrate"):
 # --------------------------------------------------------------------------
 
 def preview(toolpath, label=""):
-    """Show a toolpath in the viewer, as 304 does. Blocks until the window
-    is closed — that pause IS the gate."""
+    """Show a toolpath in the viewer — in its OWN subprocess, one per call.
+
+    A second compas_viewer window opened inside an already-running process
+    can hang silently: no window, no error, RRC just stops. Each preview
+    gets a fresh process instead, exactly like 304 always has — that fully
+    resets whatever OpenGL/Qt state a previous viewer left behind.
+
+    Blocks until the window is closed — that block IS the gate, same as
+    before, just enforced by waiting on a subprocess instead of a call.
+    """
     global _previewed_once
 
     if not SHOW_PREVIEW:
@@ -194,42 +220,61 @@ def preview(toolpath, label=""):
     if PREVIEW_ONLY_FIRST and _previewed_once:
         return True
 
-    try:
-        from robot_kinematics import forward_kinematics
-        from view_utils import show_comparison
-        from fixed_geometry import SPHERE_CENTER, SAFETY_RADIUS
-    except ImportError as error:
-        print("  [preview] viewer unavailable: {}".format(error), flush=True)
+    script = config.REPO_ROOT / "show_viewer.py"
+    if not script.exists():
+        print("  [preview] show_viewer.py not found at {} — cannot open "
+              "the viewer".format(script), flush=True)
+        describe_toolpath_fallback(toolpath, label)
         return True
 
-    padded = toolpath.with_approach_and_retract()
+    # Write just this toolpath to a scratch file for the subprocess to
+    # read. Not the same file process() writes to data/processed — that one
+    # holds the base path; this one holds whatever is about to run right
+    # now, lane or standoff applied.
+    scratch_dir = config.REPO_ROOT / "data" / "_preview_scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_file = scratch_dir / "current.json"
 
-    home_frame = None
+    from compas.data import json_dump
+    json_dump({"frames": toolpath.frames, "tile_id": toolpath.tile_id}, scratch_file)
+
+    print(flush=True)
+    print("  ◆  opening the viewer for {} — close its window to continue".format(
+        label or "this toolpath"), flush=True)
+
     try:
-        home_frame = forward_kinematics(config.HOME_URDF_PATH, config.HOME_CONFIG)
+        result = subprocess.run(
+            [sys.executable, str(script), str(scratch_file), label or "toolpath"],
+            cwd=str(config.REPO_ROOT),
+        )
+        if result.returncode != 0:
+            print("  [preview] viewer subprocess exited with an error "
+                  "(code {})".format(result.returncode), flush=True)
+            describe_toolpath_fallback(toolpath, label)
     except Exception as error:
-        print("  [preview] no home frame: {}".format(error), flush=True)
-
-    print("\n  [preview] showing {} — close the window to continue".format(
-        label or "toolpath"), flush=True)
-
-    show_comparison(
-        padded.frames, padded.frames,
-        sphere_center=SPHERE_CENTER, safety_radius=SAFETY_RADIUS,
-        home_frame=home_frame,
-    )
+        print(flush=True)
+        print("  ╔" + "═" * 56 + "╗", flush=True)
+        print("  ║  VIEWER DID NOT OPEN: {}{}║".format(
+            str(error)[:33], " " * max(0, 33 - len(str(error)))), flush=True)
+        print("  ╚" + "═" * 56 + "╝", flush=True)
+        describe_toolpath_fallback(toolpath, label)
+        print(flush=True)
 
     _previewed_once = True
     return True
-
 
 def confirm(label=""):
     """Wait for Enter before moving. Returns False if the person declines."""
     if not CONFIRM_BEFORE_RUN:
         return True
 
-    answer = input("\n  >>> Run {}?  [Enter = go, s = skip] ".format(
-        label or "this toolpath"))
+    print(flush=True)
+    print("  ┌" + "─" * 46 + "┐", flush=True)
+    print("  │  ▶  YOUR TURN — {}".format((label or "this toolpath").ljust(28)) + "│", flush=True)
+    print("  │     Enter = run it     s = skip it{}│".format(" " * 10), flush=True)
+    print("  └" + "─" * 46 + "┘", flush=True)
+
+    answer = input("  > ")
     if answer.strip().lower().startswith("s"):
         print("  skipped.", flush=True)
         return False
@@ -268,14 +313,17 @@ if __name__ == "__main__":
         for i in range(20)
     ]]
 
-    print("--- substrate ---")
-    lanes = toolpaths_for({"strokes": strokes}, tile_id="tile_001",
-                          material="substrate")
-    print("{} lane(s)".format(len(lanes)))
+    print("--- base toolpath ---")
+    base = toolpath_from_projected(path_data={"strokes": strokes},
+                                   tile_id="tile_001")
+    print("{} frames, {:.0f} mm".format(len(base), base.length))
 
-    print("\n--- water ---")
-    water = toolpaths_for({"strokes": strokes}, tile_id="tile_001",
-                          material="water")
-    print("{} pass(es)".format(len(water)))
+    print("\n--- what main.py does with it ---")
+    lanes = base.lanes()
+    print("{} lanes available (layer 1 uses lane 0, unshifted)".format(len(lanes)))
+    water = base.with_standoff()
+    print("watering standoff: {:.0f} mm from centre".format(
+        water.first.point.distance_to_point(base.first.point) and
+        water.first.point.length))
 
     print("\npipeline ok")

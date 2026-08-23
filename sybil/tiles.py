@@ -6,13 +6,17 @@ Finds the tiles on disk and remembers which class each one is. Everything
 else asks this file rather than guessing from filenames.
 
     A tiles    visitors draw on them. Substrate and water.
-    B tiles    prepared before the exhibition. Water only once it opens,
-               sprayed along the same path they were substrate-sprayed with.
+    B tiles    prepared before the exhibition. Water only, always.
+
+EVERY TILE HAS ITS OWN WATERING PATH
+Both classes. This is what a tile is watered with whenever nothing was
+drawn on it this session — the morning and evening rotation, and any A or B
+tile that a maintenance window finds untouched. B tiles use theirs always,
+since a B tile is never selected by a visitor drawing.
 
 WHY IT DISCOVERS RATHER THAN LISTS
-The tiling is still changing — six tiles today, perhaps forty later, and the
-split between A and B is not settled. So nothing here hard-codes a count.
-Add or remove an .obj and the code follows.
+The tiling is still changing — six tiles today, more later. So nothing here
+hard-codes a count. Add or remove an .obj and the code follows.
 
 NAMING
 Both layouts work, so today's files keep running and tomorrow's just drop in:
@@ -50,14 +54,25 @@ DEFAULT_CLASS = "A"
 # What to assume when a filename says nothing about its class — the current
 # tile_001.obj style. Once everything is renamed tile_A_001 / tile_B_002 or
 # split into A/ and B/ folders, this stops being used.
-# Set to None instead to REFUSE unlabelled tiles rather than guessing. Safer
-# once the renaming is done, because a stray old file would then be caught
-# instead of quietly treated as an A tile.
+# Set to None instead to REFUSE unlabelled tiles rather than guessing.
 
-B_PATH_DIR = config.REPO_ROOT / "data" / "tile_paths"
-# Where each B tile's own toolpath lives, as tile_B_002.json and so on.
-# These are the Grasshopper paths the tile was substrate-sprayed with before
-# the exhibition, replayed with water during it.
+A_TILE_PATH_DIR = config.REPO_ROOT / "data" / "tile_paths" / "A"
+B_TILE_PATH_DIR = config.REPO_ROOT / "data" / "tile_paths" / "B"
+# Where each tile's own watering path lives, split by class, as
+# tile_001.json and so on — matching the tile's id exactly.
+#
+# A_TILE_PATH_DIR — an A tile's most recently drawn path. Read whenever the
+# tile is untouched this session (rotation, or a maintenance window that
+# finds nothing new on it). WRITTEN each time a visitor draws on that tile,
+# overwriting whatever was there — see save_drawn_path() below. So an A
+# tile always waters with its own newest drawing, not a fixed export.
+#
+# B_TILE_PATH_DIR — a B tile's Grasshopper path, authored once before the
+# exhibition. Never written to at runtime. A B tile is never selected by a
+# drawing, so this is the only path it ever gets.
+#
+# Was one folder, B_PATH_DIR. Split in two because A and B paths now come
+# from different places and change on different schedules.
 
 WATER_ALL_B_EVERY_WINDOW = True
 # True  = every B tile is watered in every maintenance window. Four times a
@@ -74,7 +89,7 @@ _NAME_NUMBER = re.compile(r"(\d+)")
 
 
 class Tile:
-    """One tile: its id, its class, and where its mesh is."""
+    """One tile: its id, its class, and where its mesh and watering path are."""
 
     def __init__(self, tile_id, tile_class, mesh_path):
         self.id = tile_id
@@ -91,19 +106,38 @@ class Tile:
 
     @property
     def path_file(self):
-        """A B tile's own toolpath. None for A tiles, which get theirs from
-        whatever the visitor draws."""
-        if not self.is_b:
-            return None
-        return B_PATH_DIR / "{}.json".format(self.id)
+        """This tile's own watering path, if one exists.
+
+        A tiles: the most recent drawing saved for this tile, updated every
+        time a new one lands (see save_drawn_path()). B tiles: the
+        Grasshopper path authored once, before the exhibition.
+        """
+        folder = B_TILE_PATH_DIR if self.is_b else A_TILE_PATH_DIR
+        return folder / "{}.json".format(self.id)
 
     @property
     def has_path(self):
-        path = self.path_file
-        return path is not None and path.exists()
+        return self.path_file.exists()
 
     def __repr__(self):
         return "Tile({}, class {})".format(self.id, self.tile_class)
+
+
+def save_drawn_path(tile, frames):
+    """Overwrite this A tile's watering path with a fresh drawing.
+
+    Called once a drawing has been sprayed successfully, so a failed or
+    skipped job never overwrites a perfectly good earlier path. Does
+    nothing for a B tile — its path is authored once, in Grasshopper, and
+    runtime code never touches it.
+    """
+    if tile.is_b:
+        return
+
+    A_TILE_PATH_DIR.mkdir(parents=True, exist_ok=True)
+
+    from compas.data import json_dump
+    json_dump({"frames": frames, "tile_id": tile.id}, tile.path_file)
 
 
 def _class_from(path):
@@ -176,6 +210,17 @@ class TileRegistry:
                 return tile
         return None
 
+    def unselected(self, selected_tile_ids):
+        """Every tile NOT in the given set of ids.
+
+        Used by maintenance and rotation: these are the tiles to water with
+        their own pre-drawn path this round, rather than run a normal
+        maintenance cycle on. B tiles are always in this list, since they
+        are never selected by a drawing.
+        """
+        selected = set(selected_tile_ids)
+        return [t for t in self.tiles if t.id not in selected]
+
     def b_tiles_for_window(self, window_number, window_count=4):
         """Which B tiles to water in this maintenance window.
 
@@ -191,8 +236,9 @@ class TileRegistry:
         return [t for i, t in enumerate(b_tiles) if i % window_count == index]
 
     def missing_paths(self):
-        """B tiles with no toolpath file. These cannot be watered."""
-        return [t for t in self.b_tiles if not t.has_path]
+        """Tiles with no watering path file. These cannot be watered when
+        untouched — worth knowing before a session starts, not during it."""
+        return [t for t in self.tiles if not t.has_path]
 
     # -- reporting --------------------------------------------------------
 
@@ -202,10 +248,8 @@ class TileRegistry:
             len(self.tiles), len(self.a_tiles), len(self.b_tiles)))
 
         for tile in self.tiles:
-            note = ""
-            if tile.is_b:
-                note = "  path: {}".format("ok" if tile.has_path else "MISSING")
-            print("    {:<16} class {}{}".format(tile.id, tile.tile_class, note))
+            print("    {:<16} class {}  path: {}".format(
+                tile.id, tile.tile_class, "ok" if tile.has_path else "MISSING"))
 
         if self.unlabelled:
             print("\n  {} file(s) skipped — no class in the name or folder:".format(
@@ -216,11 +260,12 @@ class TileRegistry:
 
         missing = self.missing_paths()
         if missing:
-            print("\n  {} B tile(s) have no toolpath in {}:".format(
-                len(missing), B_PATH_DIR))
+            print("\n  {} tile(s) have no watering path in {}:".format(
+                len(missing), A_TILE_PATH_DIR.parent))
             for tile in missing:
                 print("    {}".format(tile.id))
-            print("  These cannot be watered until their path is exported.")
+            print("  These cannot be watered while untouched, or in a rotation,")
+            print("  until a path is exported for them.")
 
     def estimate_watering_s(self, per_tile_s=200.0):
         """Roughly how long it takes to water every tile once."""
@@ -261,5 +306,12 @@ if __name__ == "__main__":
         chosen = tiles.b_tiles_for_window(window)
         names = ", ".join(t.id for t in chosen) if chosen else "none"
         print("  window {}: {} tile(s) — {}".format(window, len(chosen), names))
+
+    print("\n--- unselected() ---")
+    if tiles.tiles:
+        first_id = tiles.tiles[0].id
+        rest = tiles.unselected({first_id})
+        print("  pretending {} was selected: {} other tile(s) get watered only".format(
+            first_id, len(rest)))
 
     print("\ntiles ok")
