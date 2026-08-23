@@ -162,6 +162,17 @@ class Net:
         _, d = self._nearest_index(point)
         return d
 
+    def bounds(self):
+        """The corners of the box the net fits inside.
+
+        Returns (low, high), each an (x, y, z) tuple. Useful for placing
+        test paths somewhere sensible without knowing the net's shape.
+        """
+        xs = [p[0] for p in self._points]
+        ys = [p[1] for p in self._points]
+        zs = [p[2] for p in self._points]
+        return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
+
     def project(self, point, standoff=None):
         """A point sitting `standoff` mm off the net, along the surface normal.
 

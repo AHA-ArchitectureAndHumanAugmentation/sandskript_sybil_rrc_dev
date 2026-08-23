@@ -31,6 +31,8 @@ import uuid
 from datetime import datetime
 from enum import Enum
 
+from compas.data import json_dumps, json_loads
+
 from sybil import config
 
 
@@ -85,6 +87,19 @@ def new_job_id(window):
 
 def _now():
     return datetime.now().replace(microsecond=0).isoformat()
+
+
+def _decode_frames(raw):
+    """Frames back from disk.
+
+    Accepts both the COMPAS-encoded string written by to_dict(), and a plain
+    list, so jobs written by an older version still load.
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return json_loads(raw)
+    return raw
 
 
 class Job:
@@ -185,7 +200,9 @@ class Job:
             "watered": self.watered,
             "deferred": self.deferred,
             "aborts": self.aborts,
-            "frames": self.frames,
+            # COMPAS Frames need their own encoder, so they are stored as
+            # a string inside the plain JSON rather than fought with.
+            "frames": json_dumps(self.frames),
         }
 
     @classmethod
@@ -194,7 +211,7 @@ class Job:
             job_id=data["job_id"],
             tile_id=data["tile_id"],
             kind=data["kind"],
-            frames=data.get("frames", []),
+            frames=_decode_frames(data.get("frames")),
             window=data.get("window"),
             created=data.get("created"),
             source=data.get("source", "drawn"),
