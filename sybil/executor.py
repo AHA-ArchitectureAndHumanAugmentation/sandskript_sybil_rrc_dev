@@ -272,7 +272,18 @@ class PreviewSession:
         return config.HOME_CONFIG, []
 
     def get_frame(self):
-        return self.last_frame
+        """Where the tool is. Before anything has moved, this stands in for
+        the home pose — computed offline from the URDF, exactly as 304's
+        preview does, so orientation locking works without a robot."""
+        if self.last_frame is not None:
+            return self.last_frame
+
+        try:
+            from robot_kinematics import forward_kinematics
+            return forward_kinematics(config.HOME_URDF_PATH, config.HOME_CONFIG)
+        except Exception:
+            from compas.geometry import Frame, Point
+            return Frame(Point(0, 0, 0), [1, 0, 0], [0, 1, 0])
 
     # -- outputs ----------------------------------------------------------
 

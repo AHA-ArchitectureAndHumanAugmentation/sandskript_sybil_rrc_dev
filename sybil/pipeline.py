@@ -23,6 +23,7 @@ Lives in the RRC repo only:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -52,6 +53,10 @@ PIPELINE_TIMEOUT_S = 120.0
 # --- Preview gate --------------------------------------------------------
 
 SHOW_PREVIEW = False
+# Also controls 302's own viewer: when this is False, SYBIL_NO_VIEWER=1 is
+# set in its environment so it does not stop and wait for a window to be
+# closed. See the note at the bottom of this file.
+#
 # True  = open the viewer before every toolpath and wait for the window to
 #         be closed before the robot moves. This is 304's behaviour, and it
 #         is what you want the first time the real arm runs a new path.
@@ -103,11 +108,35 @@ def save_capture(points, tile_id=None):
     return target
 
 
+def compas_path_for(capture):
+    """Where 301 writes its output for a given capture.
+
+    301 names it after the capture's folder:
+        data/in/<TS>/path.json  ->  data/compas/<TS>_compas.json
+    """
+    return config.COMPAS_DIR / "{}_compas.json".format(capture.parent.name)
+
+
+def processed_path_for(capture):
+    """Where 302 writes its output.
+
+    302 strips "_compas" from the name it is given:
+        data/compas/<TS>_compas.json  ->  data/processed/<TS>_processed.json
+    """
+    return config.PROCESSED_DIR / "{}_processed.json".format(capture.parent.name)
+
+
 def _run(script, argument):
     """Run one pipeline script and wait for it."""
     path = config.REPO_ROOT / script
     if not path.exists():
         raise PipelineError("Pipeline script not found: {}".format(path))
+
+    # 302 opens the viewer at the end of every run and blocks until the
+    # window is closed. Fine by hand, fatal unattended — so tell it not to.
+    environment = dict(os.environ)
+    if not SHOW_PREVIEW:
+        environment["SYBIL_NO_VIEWER"] = "1"
 
     result = subprocess.run(
         [sys.executable, str(path), str(argument)],
@@ -115,6 +144,7 @@ def _run(script, argument):
         capture_output=True,
         text=True,
         timeout=PIPELINE_TIMEOUT_S,
+        env=environment,
     )
 
     if result.returncode != 0:
@@ -143,36 +173,47 @@ def newest_processed(after=None):
 
 
 def process_drawing(points, tile_id=None):
-    """Take raw drawn points all the way to a processed toolpath.
-
-    Runs 301 then 302, exactly as running them by hand would, and returns
-    the path of the processed file.
-
-    Nothing is reimplemented here. If the projection or the tweening needs
-    changing, it changes in 302 and the exhibition picks it up.
-    """
-    started = time.time() - 1.0     # a second of slack for clock rounding
-
+    """Points in, processed file out. Convenience wrapper around the two
+    scripts, used when geometry arrives inline rather than as a file."""
     capture = save_capture(points, tile_id=tile_id)
     print("  [pipeline] captured {} point(s) -> {}".format(
         len(points), capture.parent.name), flush=True)
+    return run_301_302(capture)
 
+
+def run_301_302(capture):
+    """Run the two scripts on a capture, exactly as running them by hand.
+
+    Nothing is reimplemented here. If the tweening needs changing it changes
+    in 302, and the exhibition picks it up.
+    """
+    started = time.time() - 1.0     # a second of slack for clock rounding
+
+    # 301 takes the raw capture.
     _run(CONVERT_SCRIPT, capture)
-    print("  [pipeline] 301 converted to compas", flush=True)
+    compas_file = compas_path_for(capture)
+    if not compas_file.exists():
+        raise PipelineError("301 produced no file at {}".format(compas_file))
+    print("  [pipeline] 301 -> {}".format(compas_file.name), flush=True)
 
-    _run(PROCESS_SCRIPT, capture)
-    print("  [pipeline] 302 processed", flush=True)
-
-    processed = newest_processed(after=started)
-    if processed is None:
+    # 302 takes 301's OUTPUT, not the raw capture. It does the tweening that
+    # pulls the path into the robot's reach.
+    _run(PROCESS_SCRIPT, compas_file)
+    processed = processed_path_for(capture)
+    if not processed.exists():
+        # Fall back to whatever 302 wrote most recently, in case its naming
+        # ever changes.
+        processed = newest_processed(after=started)
+    if processed is None or not processed.exists():
         raise PipelineError(
-            "302 produced no new file in {}".format(config.PROCESSED_DIR))
+            "302 produced no file in {}".format(config.PROCESSED_DIR))
+    print("  [pipeline] 302 -> {}".format(processed.name), flush=True)
 
     return processed
 
 
 def toolpath_from_drawing(points, tile_id=None):
-    """Raw drawn points in, a ready Toolpath out."""
+    """Projected points in, a ready Toolpath out."""
     from sybil.toolpath import Toolpath
 
     processed = process_drawing(points, tile_id=tile_id)
@@ -180,6 +221,64 @@ def toolpath_from_drawing(points, tile_id=None):
     print("  [pipeline] {} frame(s), {:.0f} mm".format(
         len(toolpath), toolpath.length), flush=True)
     return toolpath
+
+
+def toolpath_from_projected(path_file=None, points=None, tile_id=None):
+    """A path tracking has already projected onto its tile, ready to run.
+
+    Tracking writes a json; this takes it through 301 and 302.
+
+        path_file   the json tracking wrote. Used directly, so nothing is
+                    re-encoded on the way in.
+        points      the same geometry sent inline instead, when the two
+                    programs cannot see the same folder.
+
+    Nothing is projected here. That already happened, on the tracking side,
+    onto the tile this job was assigned.
+    """
+    from sybil.toolpath import Toolpath
+
+    if path_file is not None:
+        capture = adopt_capture(Path(path_file), tile_id=tile_id)
+    elif points:
+        capture = save_capture(points, tile_id=tile_id)
+    else:
+        raise PipelineError("Nothing to process: no path_file and no points.")
+
+    processed = run_301_302(capture)
+    toolpath = Toolpath.from_json(processed)
+    print("  [pipeline] {} frame(s), {:.0f} mm".format(
+        len(toolpath), toolpath.length), flush=True)
+    return toolpath
+
+
+def adopt_capture(source, tile_id=None):
+    """Copy tracking's json into data/in, where 301 expects to find it.
+
+    Copied rather than read and rewritten, so whatever tracking produced
+    reaches 301 byte for byte.
+    """
+    folder = config.IN_DIR / _timestamp()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "path.json"
+
+    raw = source.read_text(encoding="utf-8")
+
+    # Add the tile id if tracking did not include it — 301 and 302 pass it
+    # along, and the executor needs to know which tile this belongs to.
+    if tile_id is not None:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and not data.get("tile_id"):
+                data["tile_id"] = tile_id
+                raw = json.dumps(data, indent=2)
+        except ValueError:
+            pass   # not plain json — pass it through untouched
+
+    target.write_text(raw, encoding="utf-8")
+    print("  [pipeline] adopted {} -> {}".format(source.name, folder.name),
+          flush=True)
+    return target
 
 
 # --------------------------------------------------------------------------
@@ -233,7 +332,7 @@ def confirm(label=""):
     if not CONFIRM_BEFORE_RUN:
         return True
 
-    answer = input("\n  Run {}? [Enter to run, 's' to skip] ".format(
+    answer = input("\n  >>> Run {}?  [Enter = go, s = skip] ".format(
         label or "this toolpath"))
     if answer.strip().lower().startswith("s"):
         print("  skipped.", flush=True)
@@ -281,3 +380,30 @@ if __name__ == "__main__":
     print("  {} processed file(s) already there".format(len(existing)))
     if existing:
         print("  newest: {}".format(existing[-1].name))
+
+
+# --------------------------------------------------------------------------
+# NOTE — the three lines 302 needs
+#
+# 302_process_toolpath.py ends with show_comparison(...), which opens the
+# viewer and blocks until the window is closed. Run by hand that is exactly
+# right. Run unattended it stops the robot at the first drawing of the day,
+# waiting for a window nobody will close.
+#
+# Add this near the top of 302_process_toolpath.py:
+#
+#     import os
+#     SHOW_VIEWER = not os.environ.get("SYBIL_NO_VIEWER")
+#
+# and wrap the call at the end of main():
+#
+#     if SHOW_VIEWER:
+#         show_comparison(
+#             original_frames, tweened,
+#             sphere_center=SPHERE_CENTER, target_radius=TARGET_RADIUS,
+#             safety_radius=SAFETY_RADIUS,
+#         )
+#
+# Run by hand, nothing changes — the viewer still opens. Only this pipeline
+# sets the variable, and only when the preview gate is off.
+# --------------------------------------------------------------------------

@@ -36,7 +36,7 @@ from compas.geometry import Frame, Point
 
 from sybil import config, jobs, schedule, tiles
 from sybil.executor import PreviewSession, RobotSession, ToolpathExecutor
-from sybil.link import Link, frames_from_job
+from sybil.link import Link, LinkError, geometry_from_job
 from sybil import pipeline
 from sybil.jobs import Job, JobKind, JobStore, new_job_id
 from sybil.schedule import DayMode, Phase, Plan, Schedule, WindowState
@@ -48,6 +48,23 @@ from sybil.toolpath import Toolpath
 # ==========================================================================
 
 # --- The only safety gate ------------------------------------------------
+
+DEBUG_MODE = True
+# THE ONE SWITCH. True = sit-and-watch mode:
+#
+#   - the viewer opens before the first toolpath, so you can see the
+#     geometry before anything moves
+#   - the robot waits for you to press Enter before EVERY toolpath
+#   - nothing happens that you did not agree to
+#
+# This is how you test with the real arm: sit there, look at each path,
+# press Enter. It is also how you check the pipeline without a robot.
+#
+# False = unattended. No viewer, no waiting, the day just runs. This is
+# what the exhibition uses — nobody is standing there to press Enter.
+#
+# It overrides the three gate settings in sybil/pipeline.py, so this is the
+# only place you need to change.
 
 MODE = "preview"
 # "preview"  Nothing connects to the robot. Every move is printed and
@@ -79,13 +96,6 @@ DAY_MODE = "substrate"
 # two files.
 
 # --- Where drawings come from --------------------------------------------
-
-USE_PIPELINE = True
-# True  = every drawing goes through 301 and 302, exactly as running them by
-#         hand does: COMPAS conversion, tweening, projection onto the tile,
-#         reach radius. This is what the exhibition must use.
-# False = skip them and project the points directly. Much faster, and much
-#         cruder — for testing the loop itself only. Never for the robot.
 
 PATH_SOURCE = "fake"
 # "fake"   made-up drawings appear on their own, for testing without the
@@ -256,24 +266,26 @@ class DayRunner:
             self.log("the path never came back — giving up on this one", 1)
             return None
 
-        points = job.get("points")
+        # Tracking has projected the drawing onto the tile and written a
+        # json. Find it — this refuses rather than inventing geometry.
+        try:
+            path_file, points = geometry_from_job(job)
+        except LinkError as error:
+            self.log("REFUSED — {}".format(error), 1)
+            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
+            return None
 
-        if USE_PIPELINE and points:
-            # The real route: 301 converts, 302 tweens, projects onto the
-            # tile and keeps it inside the robot's reach.
-            try:
-                toolpath = pipeline.toolpath_from_drawing(points, tile_id=tile.id)
-            except Exception as error:
-                self.log("pipeline failed — {}".format(error), 1)
-                return None
-            toolpath.tile_id = tile.id
-            toolpath.job_id = job_id
-        else:
-            frames = frames_from_job(job)
-            if not frames:
-                self.log("the path came back empty — ignored", 1)
-                return None
-            toolpath = Toolpath(frames, tile_id=tile.id, job_id=job_id)
+        # 301 converts to COMPAS, 302 tweens it into the robot's reach.
+        try:
+            toolpath = pipeline.toolpath_from_projected(
+                path_file=path_file, points=points, tile_id=tile.id)
+        except Exception as error:
+            self.log("pipeline failed — {}".format(error), 1)
+            self.link.done(job_id, tile.id, aborted=True, reason=str(error))
+            return None
+
+        toolpath.tile_id = tile.id
+        toolpath.job_id = job_id
 
         self.pending_job_id = job_id
         self.pending_tile = tile
@@ -679,8 +691,33 @@ class DayRunner:
         schedule.timings().describe()
 
 
+def apply_debug_mode():
+    """Turn DEBUG_MODE into the individual gate settings.
+
+    Keeping them in one place means there is no way to leave the viewer on
+    by accident on opening morning, or to forget to turn it on for a first
+    robot test.
+    """
+    pipeline.SHOW_PREVIEW = DEBUG_MODE
+    pipeline.CONFIRM_BEFORE_RUN = DEBUG_MODE
+    pipeline.PREVIEW_ONLY_FIRST = True   # once is enough; 64 windows is not
+
+    if DEBUG_MODE:
+        print("\n" + "=" * 60)
+        print("DEBUG MODE — you are in control")
+        print("=" * 60)
+        print("  The viewer opens before the first toolpath.")
+        print("  The robot waits for Enter before every toolpath.")
+        print("  Press 's' instead of Enter to skip one.")
+        print("  Set DEBUG_MODE = False at the top of main.py to run alone.")
+        print("=" * 60)
+    else:
+        print("\nUnattended mode — no viewer, no pauses.")
+
+
 def main():
     schedule.DAY_MODE = DAY_MODE
+    apply_debug_mode()
 
     if MODE not in ("preview", "execute"):
         raise ValueError("MODE must be 'preview' or 'execute', not {!r}".format(MODE))
@@ -690,10 +727,7 @@ def main():
         print("*** Ctrl+C now if that is not what you want. ***\n")
         clock.sleep(3)
 
-    if pipeline.SHOW_PREVIEW or pipeline.CONFIRM_BEFORE_RUN:
-        print("NOTE: the preview gate is on in sybil/pipeline.py.")
-        print("      The robot will wait for you before each toolpath.")
-        print("      Both gates must be off for an unattended day.\n")
+
 
     runner = DayRunner()
     try:
