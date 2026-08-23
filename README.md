@@ -1,634 +1,303 @@
-# Sybil Capture 2 Robot 
+# Sybil — RRC
 
-This repository contains the toolpath pipeline developed for Sybil developed 
-for Ars Electronica 2026. It converts a visitor's
-captured drawing into a spray path on one tile of a microgreens garden,
-executes it on an ABB GoFa robot through a Docker-based ROS setup, records
-what actually ran, and automatically selects which tile to work on next,
-looping back to the depth-camera capture pipeline via a lightweight ZeroMQ
-message layer.
+The robot side of the Sybil installation for Ars Electronica 2026. Runs the
+exhibition day: visitors draw, the robot sprays live, then layers and
+waters in the maintenance windows between. Talks to the tracking repo over
+ZeroMQ, receives a projected path, converts and tweens it, shows it in a
+viewer, and runs it — for real or in preview, depending on one setting.
 
-Built from Ruth's original `sandskript_compas_rrc` repository as a starting
-point; substantially restructured since.
-See Repository Structure and
-Workflow below for what changed.
+Built on Ruth's original `sandskript_compas_rrc` reference scripts.
+Restructured since into the package below; the numbered scripts (`301`,
+`302`, `304`) that used to be the whole pipeline are now either folded into
+`sybil/` or kept as standalone tools.
 
-The repository contains:
+> **Safety.** This controls a physical robot and a pneumatic sprayer.
+> `MODE = "preview"` in `main.py` and `304_send_to_robot.py` is the only
+> gate between this code and real motion — check it before running
+> anything. Keep the emergency stop accessible. Verify tool, work object
+> and workspace before a real run.
 
-- `301` / `302` / `304`: convert → process → execute the toolpath
-- A tile tracking & selection system (which tile, how many times, what's next)
-- A ZeroMQ message layer connecting to Lin's depth-camera capture pipeline
-- A blocking 3D checkpoint viewer at every stage
-- Standalone testing tools for exercising the pipeline without Rhino,
-  without access to Image Capturing, and without the robot connected
-- A Conda environment for the Python dependencies
-- A Docker Compose configuration for ROS, rosbridge, and the ABB driver
-
-> **Safety:** This repository controls a physical industrial robot and a
-> pneumatic spraying output. Test each stage separately (`TEST_STEP` 0
-> through 5), keep `304_send_to_robot.py`'s `MODE` on `"preview"` until you
-> deliberately mean to run the real robot, use reduced robot speed, keep the
-> emergency stop accessible, and verify the tool, work object, and
-> workspace before executing a complete toolpath.
-
-## Repository Structure
+## Repository structure
 
 ```text
 sandskript_sybil_rrc_dev/
-├── main.py                         # Entry point: single run, or the autonomous ZeroMQ loop
-├── pipeline_utils.py                # Shared 301 -> 302 -> 304 sequence, imported everywhere
-├── fixed_geometry.py                 # Single shared world origin + safety sphere
-├── view_utils.py                     # Blocking 3D checkpoint viewer
-├── 301_convert_to_compas_json.py     # Raw capture -> COMPAS frames
-├── 302_process_toolpath.py           # Tween + safety clamp -> robot-ready JSON
-├── 304_send_to_robot.py              # Preview / execute against the real robot
-├── tile_status.py                    # Spray history, read live from data/executed/
-├── tile_selector.py                  # Picks + records the next tile
-├── tile_announcer.py                 # Sends the selection to Lin
-├── tile_reciever.py                  # Stand-in for Lin's real receiver (name misspelled on disk)
-├── 300_watch_and_run.py              # Filesystem-polling trigger (no ZeroMQ)
-├── 300b_zmq_listener.py              # Standalone test receiver, inbound direction
-├── 300b_zmq_publisher.py             # Standalone test sender, inbound direction
-├── 301b_flat_path_to_tile.py         # Synthetic test path generator, no Rhino needed
-├── 301_toolpath_generator.ghx        # Grasshopper: exports a curve as a raw capture JSON
-├── 304_toolpath_generator_CT.gh      # Grasshopper: tween/morph prototype (now ported into 302)
-├── env_compas_rrc.yml                # Conda environment definition
-├── documentation/                    # Topic docs -- start with README_pipeline.md
-├── sybil_geo/                        # surface.obj, the physical spray-surface mesh
-├── archives/                         # Ruth's original reference scripts, kept for orientation
+├── main.py                    the exhibition — start this in the morning
+├── 304_send_to_robot.py       run ONE processed path by hand, standalone
+│
+├── sybil/                     the package everything else imports
+│   ├── config.py                robot calibration — HOME_CONFIG, speeds, tool, wobj
+│   ├── messages.py               the message protocol — IDENTICAL to tracking's copy
+│   ├── link.py                   ZMQ to the tracking program
+│   ├── net.py                    the physical net mesh — distance, project, clearance
+│   ├── convert.py                raw strokes -> COMPAS frames (was 301)
+│   ├── process.py                tween into the robot's reach (was 302)
+│   ├── pipeline.py               capture -> convert -> process -> lanes, and the debug gate
+│   ├── toolpath.py               the Toolpath class — lanes, watering standoff, safe frames
+│   ├── tiles.py                  discovers tiles from surfaces/, A and B classes
+│   ├── jobs.py                   one day's drawings, persisted to data/jobs/
+│   └── schedule.py               windows, caps, plan A/B, measured cycle times
+│
+├── show_viewer.py              opens ONE viewer window, then exits — see below
+├── fixed_geometry.py            SPHERE_CENTER, SAFETY_RADIUS — shared by everything
+├── robot_kinematics.py          offline forward kinematics, for the viewer's home marker
+├── view_utils.py                the compas_viewer comparison window itself
+│
+├── 301_convert_to_compas_json.py   kept for testing a file by hand
+├── 302_process_toolpath.py         kept for testing a file by hand
+├── 301b_flat_path_to_tile.py       synthetic test path generator, no Rhino needed
+│
+├── legacy/                    retired scripts, kept for reference — see below
+├── surfaces/                   tile_*.obj — one mesh per tile
+├── sybil_geo/surface.obj       the whole net, one mesh
+│
 ├── data/
-│   ├── in/                           # Raw captures land here (Lin, Grasshopper, or test tools)
-│   ├── compas/                       # 301's output
-│   ├── processed/                    # 302's output -- what actually gets sent to 304
-│   ├── executed/                     # 304's saved copy of every real spray
-│   └── tiles/selections/             # Every tile-selection decision, saved
-└── docker/
-    └── docker-compose.yml
+│   ├── in/                     raw captures land here
+│   ├── compas/                 convert()'s output
+│   ├── processed/              process()'s output — what 304 reads
+│   ├── jobs/<date>/             the day's drawings, one file per job, survives a restart
+│   ├── tile_paths/
+│   │   ├── A/                  each A tile's most recent drawing — overwritten every time
+│   │   └── B/                  each B tile's Grasshopper path — authored once, never touched here
+│   └── timings.json             measured cycle times, so the schedule tunes itself
+│
+├── env_compas_rrc.yml
+└── docker/docker-compose.yml
 ```
+
+### What moved where, from the original structure
+
+| Used to be | Now |
+|---|---|
+| `301_convert_to_compas_json.py`, run as a subprocess | `sybil/convert.py`, called directly |
+| `302_process_toolpath.py`, run as a subprocess | `sybil/process.py`, called directly |
+| `pipeline_utils.py` | `sybil/pipeline.py` |
+| `tile_selector.py`, `tile_announcer.py`, `tile_receiver.py`, `tile_status.py` | `sybil/tiles.py`, `sybil/link.py`, `sybil/jobs.py` |
+| `300_watch_and_run.py`, `300b_*.py` | `main.py`, run against real ZMQ instead of file-watching |
+| Duplicate robot code inside `304_send_to_robot.py` | `sybil/executor.py`, imported by both `main.py` and `304` |
+
+`304` still runs exactly as it always has — same toggles, same staged
+`TEST_STEP`, same preview-then-execute flow. It now imports its robot code
+from `sybil/` instead of defining its own copy, so it can never drift from
+what the exhibition uses.
 
 ## Workflow
 
+**One visitor drawing:**
+
 ```text
-Depth camera captures a drawing (Lin's pipeline)
+tracking sends PATH_READY  (someone drew something)
         ↓
-Sent over ZeroMQ, port 5557
+this side picks a tile, sends TILE_ASSIGNED
         ↓
-301: raw capture -> COMPAS frames
+tracking projects the drawing onto that tile, sends JOB back
         ↓
-302: tween morph + safety clamp -> robot-ready JSON
+sybil/convert.py    — raw strokes -> COMPAS frames
         ↓
-Blocking 3D preview (view_utils.py) -- closed manually before continuing
+sybil/process.py    — tweened into the robot's reach, saved to data/processed/
         ↓
-304: connect to ROS and ABB (only if MODE = "execute")
+sybil/toolpath.py   — lanes (substrate) or standoff (water) applied
         ↓
-Capture the nozzle orientation at HOME_CONFIG (if ORIENTATION_MODE = "fixed")
+the viewer opens — DEBUG_MODE only, otherwise skipped
         ↓
-Approach the toolpath safely
+executed for real (MODE = "execute") or pretended (MODE = "preview")
         ↓
-Turn the spray output ON
+DONE sent back to tracking, job saved to data/jobs/
         ↓
-Follow the blended linear toolpath
-        ↓
-Turn the spray output OFF
-        ↓
-Retract and return home
-        ↓
-Record what actually ran -> data/executed/
-        ↓
-Select the next tile, checked against spray-frequency limits
-        ↓
-Announce the next tile to Lin over ZeroMQ, port 5558
-        ↓
-(loop back to the top)
+back to READY
 ```
 
-## 1. Requirements
+**One exhibition day**, from `main.py`:
 
-### Software
+```text
+before 10:00     ROTATION      water every tile, its own saved path
+10:00-10:30      INTERACTION   visitors draw, layer 1 sprays live
+10:30-12:00      MAINTENANCE   drawn tiles get remaining layers, then watering;
+                                every untouched tile — A or B — watered with its
+                                own saved path instead
+                 ... repeated four times ...
+16:30-18:00      MAINTENANCE   plus anything deferred earlier
+after 18:00      ROTATION      water every tile again
+```
 
-- Windows
-- Conda or Miniconda
-- Docker Desktop
-- Rhino 8
-- Grasshopper
-- ABB RobotWare system configured for `compas_rrc`
+## Requirements
 
-### Hardware
+Same as the original setup — see `env_compas_rrc.yml`:
 
-- ABB GoFa robot
-- ABB controller and FlexPendant
-- Spraying tool configured on the robot
-- Pneumatic valve connected to a robot digital output
-- Computer connected to the ABB controller network
-
-## 2. Install the Conda Environment
-
-Open Anaconda Prompt or a terminal in the repository folder.
-
-Create the environment:
+- Windows, Conda or Miniconda
+- Docker Desktop (ROS, rosbridge, ABB driver)
+- Rhino 8 + Grasshopper, for authoring B-tile paths and tile meshes
+- ABB RobotWare configured for `compas_rrc`
+- ABB GoFa, controller, FlexPendant, spraying tool, pneumatic valve
 
 ```bash
 conda env create -f env_compas_rrc.yml
-```
-
-Activate it:
-
-```bash
 conda activate compas_rrc
-```
-
-**`pyzmq` is not yet in `env_compas_rrc.yml`** — it was added during
-development via a direct `pip install` and never folded back into the
-environment file. Install it manually until that's fixed:
-
-```bash
 pip install pyzmq --break-system-packages
+python -c "import compas, compas_rrc, compas_fab, roslibpy, zmq; print('ok')"
 ```
 
-Verify the main imports:
+## Running the exhibition
 
-```bash
-python -c "import compas; import compas_rrc; import compas_fab; import roslibpy; import zmq; print('Environment works')"
+Open `main.py`. Everything you would change is in the `SETTINGS` block at
+the top.
+
+### The one safety gate
+
+```python
+DEBUG_MODE = True
+# True  = viewer opens before EVERY toolpath, robot waits for Enter.
+#         Sit there, look at each path, press Enter. This is how you test
+#         with the real arm, and how you check the pipeline without one.
+# False = unattended. No viewer, no waiting. What the exhibition uses.
+
+MODE = "preview"
+# "preview"  nothing connects to the robot, everything is printed and timed
+# "execute"  connects to ROS and moves the real arm
 ```
 
-To update an existing environment after modifying the YAML file:
+### What to run
 
-```bash
-conda env update -f env_compas_rrc.yml --prune
+```python
+RUN_ONLY = "day"
+# "day"           the whole exhibition day
+# "interaction"   one interaction window only — needs tracking running,
+#                 no real-time limit while testing, stops on cap or Ctrl+C
+# "maintenance"   one maintenance window, on whatever is already on disk
+# "rotation"      water every tile once, using its own saved path
 ```
 
-The environment includes (carried over from the original setup — confirm
-against your actual `env_compas_rrc.yml` if in doubt):
+### Tile selection
 
-| Package | Version | Purpose |
-|---|---:|---|
-| Python | 3.12.12 | Python runtime |
-| COMPAS | 2.14.1 | Geometry and data framework |
-| compas_rrc | 2.0.0 | Communication with ABB through ROS |
-| compas_fab | 1.1.0 | Robotic fabrication tools |
-| compas_robots | 0.6.0 | Robot-model tools |
-| roslibpy | 1.8.1 | Python connection to rosbridge |
-| Autobahn | 24.4.2 | WebSocket communication |
-| pyzmq | — | Tile-selection messaging (installed manually, see above) |
-
-## 3. Start the ROS and ABB Services
-
-The Docker configuration starts three services:
-
-| Service | Purpose | Port |
-|---|---|---:|
-| `ros-master` | Runs `roscore` | `11311` |
-| `ros-bridge` | Runs the rosbridge WebSocket server | `9090` |
-| `abb-driver` | Connects ROS to the ABB controller | ABB streaming/state ports |
-
-From the repository folder, start the services with:
-
-```bash
-cd docker
-docker compose up
+```python
+TILE_SELECT_MODE = "auto"
+# "auto"             least substrate today gets picked first
+# "fixed"            always FIXED_TILE_ID, every single time — for testing
+# "start_then_auto"  START_TILE_ID for the FIRST drawing only, auto after
 ```
 
-To run them in the background:
+### Timing
 
-```bash
-docker compose up -d
+```python
+FAST_FORWARD = 1          # 1 = real time, required when tracking is running
+PREVIEW_MOTION_SPEED = 60 # fake robot motions finish fast even at real clock speed
+START_AT = "10:00"        # where in the day to begin
 ```
 
-To stop them:
+### Lane shifting
 
-```bash
-docker compose down
+```python
+LANES_ENABLED = True      # sybil/toolpath.py — False runs every layer on the
+                           # unshifted original path, no net/reach correction
 ```
 
-The current ABB driver configuration uses:
+## The viewer
 
-```yaml
-robot_ip: 192.168.125.1
-robot_streaming_port: 30101
-robot_state_port: 30201
-namespace: rob1
-```
+Each viewer opens in its **own short-lived subprocess** (`show_viewer.py`),
+not inside the long-running `main.py` process. A second `compas_viewer`
+window opened inside an already-running process can hang silently — no
+window, no error. A fresh process per viewer avoids that entirely, at the
+cost of a second or two per call.
 
-`192.168.125.1` is configured as the real controller service-port address.
-Change `robot_ip` in `docker/docker-compose.yml` when using another
-controller address or a virtual controller.
+If the viewer genuinely cannot open, the path is printed instead — tile,
+frame count, length, first and last point — so nothing disappears
+silently.
 
-## 4. Generate a Toolpath
+## Data formats
 
-A raw capture can come from three places:
-
-| Source | How |
-|---|---|
-| Lin's real pipeline | Sent automatically over ZeroMQ once her side is wired up — see `documentation/README_messaging.md` |
-| Manual Grasshopper export | Open `301_toolpath_generator.ghx`, set `tile_id`, click Save |
-| Synthetic test path | `python 301b_flat_path_to_tile.py test_path.json --tile-id 2` — no Rhino needed |
-
-All three land in `data/in/<timestamp>/path.json`, in the same raw format
-either way — see Toolpath Data Format below.
-
-## 5. Toolpath Data Format
-
-**Raw capture** (what lands in `data/in/`) — a list of strokes, each a list
-of points as planes:
+**Raw capture**, `data/in/<timestamp>/path.json` — a list of strokes, each
+a list of points as planes, coordinates in millimetres:
 
 ```json
 {
-  "tile_id": 2,
-  "strokes": [
-    [
-      { "plane": { "origin": [200.0, 500.0, 0.0], "xaxis": [1.0, 0.0, 0.0], "yaxis": [0.0, -1.0, 0.0] } }
-    ]
-  ]
+  "tile_id": "tile_012",
+  "strokes": [[
+    { "plane": { "origin": [200.0, 500.0, 0.0], "xaxis": [1,0,0], "yaxis": [0,-1,0] } }
+  ]]
 }
 ```
 
-`tile_id` is optional — if absent, it stays `None` all the way through the
-pipeline, and 304 will skip spray recording rather than guess which tile it
-belongs to.
-
-**Converted / processed frames** (301's and 302's output) — a flat list of
-COMPAS `Frame` objects:
+**Converted / processed frames**, `data/compas/` and `data/processed/` — a
+flat list of COMPAS `Frame` objects, same shape either stage:
 
 ```json
 {
   "frames": [
-    {
-      "dtype": "compas.geometry/Frame",
-      "data": {
-        "point": [200.0, 500.0, 0.0],
-        "xaxis": [1.0, 0.0, 0.0],
-        "yaxis": [0.0, -1.0, 0.0]
-      }
-    }
+    { "dtype": "compas.geometry/Frame",
+      "data": { "point": [200.0, 500.0, 0.0], "xaxis": [1,0,0], "yaxis": [0,-1,0] } }
   ],
-  "tile_id": 2
+  "tile_id": "tile_012"
 }
 ```
 
-| Attribute | Type | Description |
-|---|---|---|
-| `point` | `[x, y, z]` | TCP position in millimetres |
-| `xaxis` | `[x, y, z]` | Frame X-axis |
-| `yaxis` | `[x, y, z]` | Frame Y-axis |
-| `frames` | list | Ordered robot targets |
-| `tile_id` | int or null | Which tile this path belongs to |
+**A tile's watering path**, `data/tile_paths/A/<tile_id>.json` — same
+frames shape, overwritten every time a fresh drawing is sprayed on that
+tile. **B tiles**, `data/tile_paths/B/<tile_id>.json` — same shape,
+authored once in Grasshopper, never touched by runtime code.
 
-## 6. Configure the Robot Script
+## Safety checklist
 
-Open `304_send_to_robot.py`.
-
-### Robot definitions
-
-```python
-HOME_CONFIG = [-89.68, -8.48, -191.38, -0.58, 22.8, -0.25]
-TOOL_NAME = "t_SprayingTool"
-WORK_OBJECT = "wobj0"
-SPRAY_OUTPUT = "ABB_Scalable_IO_0_DO1"
-PUMP_OUTPUT = "ABB_Scalable_IO_0_DO2"
-```
-
-These are calibrated to the real robot — **never revert them** to older
-reference values (an earlier version of this script used a different
-`HOME_CONFIG` and `WORK_OBJECT = "wobj_SprayingNet"`; both were wrong for
-this setup).
-
-| Parameter | Purpose |
-|---|---|
-| `HOME_CONFIG` | Joint configuration used before and after spraying |
-| `TOOL_NAME` | ABB tool-data name for the spraying tool |
-| `WORK_OBJECT` | ABB work-object name for the spraying surface |
-| `SPRAY_OUTPUT` | ABB digital output controlling the spray valve |
-| `PUMP_OUTPUT` | ABB digital output controlling the pump, turned on first |
-
-### Movement parameters
-
-```python
-HOME_SPEED = 300
-APPROACH_SPEED = 200
-TOOLPATH_SPEED = 600
-SAFE_OFFSET = 100.0
-```
-
-| Parameter | Current value | Purpose |
-|---|---:|---|
-| `HOME_SPEED` | 300 mm/s | Joint movement to and from home |
-| `APPROACH_SPEED` | 200 mm/s | Movement to safe and first frames |
-| `TOOLPATH_SPEED` | 600 mm/s | Linear movement during spraying |
-| `SAFE_OFFSET` | 100 mm | Retreat distance for approach/retract frames |
-
-**There is no `TOOLPATH_OFFSET` anymore.** Positioning and reach are
-handled entirely by 302's tween/safety-clamp math (see
-`documentation/README_pipeline.md`) — nothing in 304 manually shifts the
-path.
-
-**The safe frame no longer translates straight up in Z.** It retreats
-toward `SPHERE_CENTER` (from `fixed_geometry.py`), computed fresh from each
-point's actual position:
-
-```python
-direction = Vector.from_start_end(frame.point, SPHERE_CENTER)
-direction.unitize()
-safe_point = frame.point + direction * SAFE_OFFSET
-```
-
-### Select the input file
-
-The script auto-picks the most recently modified file in `data/processed/`:
-
-```python
-def latest_processed_path():
-    files = sorted(PROCESSED_DIR.glob("*_processed.json"), key=lambda p: p.stat().st_mtime)
-    return files[-1]
-```
-
-To use a specific file instead, pass it as an argument:
-
-```bash
-python 304_send_to_robot.py data/processed/some_file_processed.json
-```
-
-## 7. Nozzle Orientation
-
-`ORIENTATION_MODE` controls this, switchable for testing either way:
-
-```python
-ORIENTATION_MODE = "radial"   # or "fixed"
-```
-
-- **`"radial"`** (default) — every frame keeps its own per-point
-  orientation from the tween, pointing outward from the shared center.
-  Matches what the preview viewer shows.
-- **`"fixed"`** — after the robot reaches `HOME_CONFIG`, the script reads
-  the live TCP orientation and applies it to every frame, exactly like the
-  original design: Grasshopper controls position, the home orientation
-  controls the nozzle direction throughout.
-
-Before running a complete path in `"fixed"` mode, confirm the nozzle
-orientation at home is correct for spraying.
-
-## 8. Test Stages
-
-Select the stage with:
-
-```python
-TEST_STEP = 5
-```
-
-| Step | Action |
-|---:|---|
-| `0` | Test Python-to-ABB communication |
-| `1` | Read current robot joints and external axes |
-| `2` | Set the tool/work object, move home, resolve orientation |
-| `3` | Move to the safe frame above the first path point |
-| `4` | Move to the first toolpath frame |
-| `5` | Turn on spraying, execute the complete path, retract, return home, record, select next tile, announce it |
-
-For a new setup or path, test sequentially: `0 → 1 → 2 → 3 → 4 → 5`. Do not
-start at `5` until the previous stages have been verified physically.
-
-`MODE` governs whether any of this touches the real robot at all —
-`"preview"` never connects; only `"execute"` does. See
-`documentation/README_testing.md` for the full set of safety flags.
-
-## 9. Run the Robot Program
-
-Confirm that:
-
-1. Docker services are running.
-2. The ABB controller is reachable.
-3. The correct tool and work object exist.
-4. The digital output names are correct.
-5. The robot workspace is clear.
-6. The correct processed file is selected (or the latest one is the intended one).
-7. `tile_id` is present in that file, if you want the loop to continue automatically.
-8. `TEST_STEP` and `MODE` are set appropriately.
-9. `tile_reciever.py` is running in another terminal, if you want the next-tile announcement to be received.
-
-Activate the environment and run:
-
-```bash
-conda activate compas_rrc
-python 304_send_to_robot.py
-```
-
-The script connects to:
-
-```python
-abb = rrc.AbbClient(ros, "/rob1")
-```
-
-The `/rob1` namespace must match the namespace in `docker/docker-compose.yml`.
-
-## 10. Complete Movement Sequence
-
-With `TEST_STEP = 5` and `MODE = "execute"`, the program performs:
-
-1. Connect to ROS and ABB.
-2. Verify communication.
-3. Read the current robot joints.
-4. Set `t_SprayingTool` and `wobj0`.
-5. Set acceleration to `20, 20`.
-6. Move to `HOME_CONFIG`.
-7. Resolve orientation (`ORIENTATION_MODE`).
-8. Move to the first safe frame.
-9. Move to the first toolpath frame.
-10. Turn the pump ON, wait `PUMP_START_DELAY` seconds, turn the spray valve ON.
-11. Stream the intermediate frames with linear blended movement.
-12. Stop precisely at the final frame.
-13. Turn the spray valve OFF, then the pump OFF.
-14. Move to a safe frame above the final point.
-15. Return to `HOME_CONFIG`.
-16. Save a full copy of the executed toolpath to `data/executed/`.
-17. Select the next tile, checked against spray-frequency limits.
-18. Announce the next tile to Lin over ZeroMQ.
-
-## 11. Continuous Toolpath Motion
-
-Intermediate targets use:
-
-```python
-abb.send(
-    rrc.MoveToFrame(
-        frame,
-        speed=TOOLPATH_SPEED,
-        zone=rrc.Zone.Z10,
-        motion_type=rrc.Motion.LINEAR,
-    )
-)
-```
-
-This provides linear TCP movement, a `Z10` blending zone, queued commands
-through `abb.send(...)`, and smoother motion without a complete stop at
-every intermediate frame.
-
-The final target uses:
-
-```python
-abb.send_and_wait(
-    rrc.MoveToFrame(
-        frame,
-        speed=TOOLPATH_SPEED,
-        zone=rrc.Zone.FINE,
-        motion_type=rrc.Motion.LINEAR,
-    )
-)
-```
-
-This makes the robot reach and stop at the exact final frame before the
-spraying output is turned off.
-
-## 12. Spray Output Control
-
-Two outputs, turned on in sequence with a short delay between them — the
-pump first, so material has time to reach the nozzle before the valve
-opens:
-
-```python
-robot.pump_on()
-abb.send_and_wait(rrc.WaitTime(PUMP_START_DELAY))
-robot.spray_on()
-```
-
-Both are wrapped in `try/finally`, so the script attempts to turn both off
-even if a robot movement raises an error:
-
-```python
-try:
-    pump_on(); spray_on()
-    # robot movement
-finally:
-    spray_off(); pump_off()
-```
-
-This is a software safeguard only. The pneumatic system must still have
-appropriate physical safety controls.
+- [ ] Correct tool mounted, correct ABB tool data selected
+- [ ] Correct work object selected and calibrated
+- [ ] Digital outputs confirmed — pump, spray valve
+- [ ] Air pressure and valve operation checked separately
+- [ ] `DEBUG_MODE` and `MODE` set deliberately, not left over from testing
+- [ ] `304_send_to_robot.py`, `TEST_STEP` 0→4 completed before 5
+- [ ] Robot speed reduced for the first run of a new path
+- [ ] Workspace clear, hose cannot catch or enter the joints
+- [ ] Emergency stop accessible
+- [ ] Spray output confirmed OFF before approaching the robot
 
 ## Troubleshooting
 
-### Conda environment already exists
+**`messages.py` differs between the two repos.** Both copies must be
+byte-identical — the protocol version guard will refuse a mismatched
+message rather than silently mangling it. Copy one over the other.
 
-```bash
-conda env update -f env_compas_rrc.yml --prune
-```
+**A second viewer window never appears, `main.py` seems stuck.** Fixed —
+each viewer now runs in its own subprocess via `show_viewer.py`. If it
+still happens, `show_viewer.py` may be missing from the repo root, or
+`robot_kinematics.py` / `view_utils.py` / `fixed_geometry.py` aren't
+importing cleanly — check with `python -c "import view_utils"` etc.
 
-### `ModuleNotFoundError: No module named 'zmq'`
+**Tracking says `TILE_ASSIGNED TIMED OUT`.** RRC was busy — mid-viewer, or
+waiting at the confirm prompt from a previous drawing — when the message
+arrived. In `DEBUG_MODE`, wait for the boxed `READY` banner before
+triggering another drawing on the tracking side.
 
-`pyzmq` isn't in `env_compas_rrc.yml` yet — see Install the Conda
-Environment above.
+**A whole interaction window passes in a few real seconds.**
+`FAST_FORWARD` is set high. It must be `1` when tracking is running, since
+tracking's waits are in real seconds.
 
-### `ModuleNotFoundError` (anything else)
+**Lane shifting looks wrong — path drifts toward the robot, or into the
+net.** Set `LANES_ENABLED = False` in `sybil/toolpath.py` to run without
+shifting while this is worked out. See `sybil/toolpath.py`'s own comments
+for the two corrections involved (net clearance, reach sphere) and why a
+single pass isn't always enough on a sharply curved tile.
 
-```bash
-conda activate compas_rrc
-python -c "import compas_rrc; print(compas_rrc.__version__)"
-```
+**`git checkout` breaks "pick the newest file" logic.** `git checkout`
+resets every file's modified-time. Anything that needs "the newest
+capture" sorts by the timestamp in the *folder name*, not modified-time,
+specifically to avoid this.
 
-### Docker services do not connect
-
-```bash
-docker compose -f docker/docker-compose.yml ps
-docker compose -f docker/docker-compose.yml logs
-```
-
-Confirm Docker Desktop is running, port `9090` is available, the ABB
-controller is reachable, and the namespace is `rob1`.
-
-### A script hangs with no error, right after "Announced tile X"
-
-`tile_announcer.py` is waiting to deliver a message with nothing connected
-to receive it. Start `tile_reciever.py` first, before anything that
-announces a tile. This shouldn't hang *forever* anymore (`LINGER` is set),
-but it will still wait up to a second before giving up — see
-`documentation/README_messaging.md`.
-
-### The wrong capture gets picked up after a `git checkout`
-
-`git checkout` resets every file's modified-time, even unchanged ones.
-`main.py` and `300b_zmq_publisher.py` both sort `data/in` by the timestamp
-in the *folder name*, not modified-time, specifically to avoid this — if
-something else in the repo ever needs "the newest file," use the same
-approach.
-
-### An edit doesn't seem to take effect
-
-Confirm it actually saved to disk before assuming it's a caching problem:
+**An edit doesn't seem to take effect.** Confirm it saved:
 
 ```powershell
 Get-Content the_file.py | Select-String "the thing you added"
 ```
 
-An unsaved editor tab and a stale `__pycache__` look identical from the
-outside.
+## Current status
 
-### JSON file is not found / does not contain frames / toolpath contains no frames
+Working: the full day loop, real ZMQ round trip with tracking, real
+convert/tween, per-subprocess viewer, job persistence across a restart,
+schedule that tunes itself from measured cycle times, A/B tile watering
+unified under one mechanism.
 
-Same as before — the data folder must be beside the script, the root JSON
-object must contain a `frames` list, and the program intentionally stops
-if that list is empty. Regenerate from Grasshopper, `301b`, or a real
-capture.
-
-### Robot moves to the wrong location
-
-Check `WORK_OBJECT`, the JSON coordinates, ABB work-object calibration,
-millimetre units, `SPHERE_CENTER`/`SAFETY_RADIUS` in `fixed_geometry.py`,
-and the first/last frames printed by the script.
-
-### Nozzle points in the wrong direction
-
-Check `ORIENTATION_MODE`. In `"fixed"` mode, verify the home nozzle
-orientation before moving. In `"radial"` mode, this is derived
-geometrically from `SPHERE_CENTER` — confirm that's still correct.
-
-### Robot pauses between points
-
-Confirm intermediate targets use `abb.send(...)`, `zone=rrc.Zone.Z10`,
-`motion_type=rrc.Motion.LINEAR`. The final frame should remain `FINE` and
-use `send_and_wait(...)`.
-
-### Spray does not activate
-
-Check `SPRAY_OUTPUT` and `PUMP_OUTPUT` match the ABB signal names exactly,
-both outputs are configured and writable in RobotWare, valve wiring and
-power supply are correct, the pneumatic supply is connected, and the robot
-safety state permits output activation.
-
-## Safety Checklist
-
-Before every physical run:
-
-- [ ] Correct tool mounted and secured
-- [ ] Correct ABB tool data selected
-- [ ] Correct work object selected and calibrated
-- [ ] Correct digital outputs confirmed (pump and spray valve)
-- [ ] Air pressure and valve operation checked separately
-- [ ] Toolpath file verified, `tile_id` present if the loop should continue
-- [ ] First and last frames inspected
-- [ ] `ORIENTATION_MODE` and `MODE` set deliberately, not left over from testing
-- [ ] Test Steps 0–4 completed successfully
-- [ ] Robot speed reduced for the first run
-- [ ] Workspace clear of people and obstacles
-- [ ] Hose cannot catch, pull, or enter robot joints
-- [ ] Emergency stop accessible
-- [ ] Spray output confirmed OFF before approaching the robot
-
-## Current Capabilities
-
-- Depth-camera capture ingestion, or manual Grasshopper / synthetic test paths
-- Tween-morph toolpath processing with a hard safety-radius clamp
-- Two nozzle-orientation modes, switchable for comparison
-- Staged robot testing (`TEST_STEP` 0–5), with `MODE` gating any real connection
-- Safe approach and retraction frames, computed live toward the shared center
-- Continuous blended linear motion
-- Pump + spray valve digital output control, sequenced with a start delay
-- Automatic output-off attempt after movement errors
-- Every real execution recorded, self-contained, in `data/executed/`
-- Automatic next-tile selection: rate limits, optional lifetime caps, retry, fallback
-- A ZeroMQ message layer to Lin's capture pipeline, both directions
-- Docker-based ROS, rosbridge, and ABB driver setup
+Open: lane shifting needs another pass (net-clearance correction under
+sharp curvature, cumulative viewer context) — disabled via
+`LANES_ENABLED = False` until then. Most A tiles have no watering path yet
+— final tiling and pre-drawn toolpaths are still being generated.
 
 ## Project
 
 **Sandskript — Sybil**
-MAS Architecture and Digital Fabrication
-ETH Zürich
-2026
+MAS Architecture and Digital Fabrication, ETH Zürich, 2026

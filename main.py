@@ -76,7 +76,7 @@ MODE = "preview"
 
 # --- What to run ---------------------------------------------------------
 
-RUN_ONLY = "interaction"
+RUN_ONLY = "maintenance"
 # "day"           the whole thing, start to finish.
 # "interaction"   one interaction window only. Needs tracking running.
 # "maintenance"   one maintenance window only, on whatever is on disk from
@@ -435,17 +435,25 @@ class DayRunner:
         # original; layers 2+ run a shifted lane, watering runs the
         # standoff pull-back. The viewer has to show the real thing that
         # is about to happen, not the starting point it was built from.
+        #
+        # context: every lane already sprayed for this job, so the viewer
+        # can show "here's what's already down, here's the new one" rather
+        # than one shape in isolation. lanes() is deterministic, so this is
+        # just recomputed each time rather than tracked as separate state.
+        context = None
         if is_water:
             to_run = base.with_standoff()
         else:
             lane_index = 0 if layer == 1 else layer - 1
             lanes = base.lanes()
             to_run = lanes[min(lane_index, len(lanes) - 1)]
+            context = lanes[:lane_index] or None
 
         self.debug_step("toolpath ready to run", "{} frames, {:.0f} mm".format(
             len(to_run), to_run.length))
 
-        if not pipeline.gate(to_run, label=label, is_rotation=is_rotation):
+        if not pipeline.gate(to_run, label=label, is_rotation=is_rotation,
+                             context=context):
             self.log("skipped by request", 1)
             return False
 

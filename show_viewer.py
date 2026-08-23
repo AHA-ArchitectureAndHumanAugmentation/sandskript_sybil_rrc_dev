@@ -24,13 +24,14 @@ writes. Not meant to be run by hand — sybil/pipeline.py launches this.
 import sys
 from pathlib import Path
 
-from compas.data import json_load
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixed_geometry import SPHERE_CENTER, SAFETY_RADIUS
 from robot_kinematics import forward_kinematics
 from view_utils import show_comparison
+
+from compas.data import json_load
 
 from sybil import config
 from sybil.toolpath import Toolpath
@@ -44,8 +45,21 @@ def main():
     toolpath_path = Path(sys.argv[1])
     label = sys.argv[2] if len(sys.argv) > 2 else "toolpath"
 
-    toolpath = Toolpath.from_json(toolpath_path)
-    padded = toolpath.with_approach_and_retract()
+    raw = json_load(toolpath_path)
+    current = Toolpath(raw["frames"], tile_id=raw.get("tile_id"))
+    padded = current.with_approach_and_retract()
+
+    # Earlier lanes, if any were included — shown as the "before" polyline
+    # (light grey) so the new lane's position relative to what has already
+    # sprayed is visible, not just the new shape on its own. Concatenated
+    # end to end, so a straight connecting line may appear between separate
+    # lanes — a minor visual artefact, not a real path.
+    context_raw = raw.get("context_frames") or []
+    if context_raw:
+        context = Toolpath(context_raw, tile_id=raw.get("tile_id"))
+        before_frames = context.frames
+    else:
+        before_frames = padded.frames
 
     home_frame = None
     try:
@@ -53,11 +67,13 @@ def main():
     except Exception as error:
         print("Could not compute the home frame: {}".format(error))
 
-    print("Showing {} — {} frames. Close the window to continue.".format(
-        label, len(padded)))
+    print("Showing {} — {} frames{}. Close the window to continue.".format(
+        label, len(padded),
+        ", {} context frame(s) from earlier lanes".format(len(context_raw))
+        if context_raw else ""))
 
     show_comparison(
-        padded.frames, padded.frames,
+        before_frames, padded.frames,
         sphere_center=SPHERE_CENTER, safety_radius=SAFETY_RADIUS,
         home_frame=home_frame,
     )

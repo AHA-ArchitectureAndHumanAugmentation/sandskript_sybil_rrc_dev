@@ -202,8 +202,13 @@ def toolpath_from_projected(path_data=None, path_file=None, points=None,
 # Preview gate
 # --------------------------------------------------------------------------
 
-def preview(toolpath, label=""):
+def preview(toolpath, label="", context=None):
     """Show a toolpath in the viewer — in its OWN subprocess, one per call.
+
+    context, if given, is a list of earlier Toolpaths to show alongside the
+    current one — e.g. lane 0 and lane 1, greyed out, while lane 2 is shown
+    dark. Lets you see each new lane land relative to what has already been
+    sprayed, instead of one shape in isolation every time.
 
     A second compas_viewer window opened inside an already-running process
     can hang silently: no window, no error, RRC just stops. Each preview
@@ -236,7 +241,17 @@ def preview(toolpath, label=""):
     scratch_file = scratch_dir / "current.json"
 
     from compas.data import json_dump
-    json_dump({"frames": toolpath.frames, "tile_id": toolpath.tile_id}, scratch_file)
+    context_frames = []
+    for earlier in (context or []):
+        context_frames.extend(earlier.frames)
+    json_dump(
+        {
+            "frames": toolpath.frames,
+            "context_frames": context_frames,
+            "tile_id": toolpath.tile_id,
+        },
+        scratch_file,
+    )
 
     print(flush=True)
     print("  ◆  opening the viewer for {} — close its window to continue".format(
@@ -263,6 +278,24 @@ def preview(toolpath, label=""):
     _previewed_once = True
     return True
 
+def describe_toolpath_fallback(toolpath, label=""):
+    """Printed whenever the viewer cannot be shown, so a path never just
+    disappears silently. Not a substitute for looking at it, but enough to
+    confirm it exists and roughly what it is.
+
+    (Re-added — an earlier edit that rewrote preview() for the subprocess
+    viewer accidentally deleted this along with it, since both were sitting
+    in the same block of the file at the time.)
+    """
+    print("  no viewer — path summary for {}:".format(label or "this toolpath"),
+          flush=True)
+    print("    tile:    {}".format(toolpath.tile_id), flush=True)
+    print("    frames:  {}".format(len(toolpath)), flush=True)
+    print("    length:  {:.0f} mm".format(toolpath.length), flush=True)
+    print("    first:   {}".format(toolpath.first.point), flush=True)
+    print("    last:    {}".format(toolpath.last.point), flush=True)
+
+
 def confirm(label=""):
     """Wait for Enter before moving. Returns False if the person declines."""
     if not CONFIRM_BEFORE_RUN:
@@ -281,18 +314,20 @@ def confirm(label=""):
     return True
 
 
-def gate(toolpath, label="", is_rotation=False):
+def gate(toolpath, label="", is_rotation=False, context=None):
     """Both checks, in order: look at it, then agree to it.
 
     In preview mode nothing moves, so closing the window and pressing Enter
     simply lets the loop carry on as though the robot had run.
+
+    context: earlier Toolpaths to show alongside this one — see preview().
 
     Returns True if the robot should go ahead.
     """
     if is_rotation and not GATE_ROTATION:
         return True
 
-    preview(toolpath, label=label)
+    preview(toolpath, label=label, context=context)
     return confirm(label=label)
 
 
