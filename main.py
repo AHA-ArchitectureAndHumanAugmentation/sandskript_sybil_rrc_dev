@@ -76,7 +76,7 @@ MODE = "preview"
 
 # --- What to run ---------------------------------------------------------
 
-RUN_ONLY = "maintenance"
+RUN_ONLY = "interaction"
 # "day"           the whole thing, start to finish.
 # "interaction"   one interaction window only. Needs tracking running.
 # "maintenance"   one maintenance window only, on whatever is on disk from
@@ -111,7 +111,7 @@ SHOW_CLOCK = True
 
 # --- Which tile a drawing lands on ----------------------------------------
 
-TILE_SELECT_MODE = "auto"
+TILE_SELECT_MODE = "fixed"
 # "auto"             pick whichever A tile has had the least substrate
 #                    today. Spreads drawings across the surface on its own.
 # "fixed"            always use FIXED_TILE_ID below, every single time. For
