@@ -536,7 +536,12 @@ class DayRunner:
         total = len(every)
         self.log("{} tile(s) to water".format(total))
 
-        time_boxed = self.schedule.phase(self.clock.now()) is Phase.MORNING_WATER
+        # Both rotations are time-boxed now — morning against the first
+        # interaction window opening, evening against EVENING_WATER_END.
+        # Neither runs past its own deadline; whatever tiles are left get
+        # skipped and logged, same as always.
+        time_boxed = self.schedule.phase(self.clock.now()) in (
+            Phase.MORNING_WATER, Phase.EVENING_WATER)
         watered = 0
         skipped = 0
 
@@ -775,15 +780,12 @@ class DayRunner:
                 phase = self.schedule.phase(now)
 
                 if phase is Phase.CLOSED:
-                    if evening_done:
-                        break
-                    if morning_done:
-                        self.do_rotation("EVENING WATERING ROTATION")
-                        evening_done = True
-                        continue
-                    break
+                    # Only means "before the day has started" now — see
+                    # schedule.py's phase(). Evening watering has its own
+                    # branch below, symmetric to the morning one.
+                    self.clock.sleep(60)
 
-                if phase is Phase.MORNING_WATER:
+                elif phase is Phase.MORNING_WATER:
                     if not morning_done:
                         self.do_rotation("MORNING WATERING ROTATION")
                         morning_done = True
@@ -800,8 +802,11 @@ class DayRunner:
                     if not evening_done:
                         self.do_rotation("EVENING WATERING ROTATION")
                         evening_done = True
-                    else:
-                        self.clock.sleep(60)
+                        continue
+                    # Evening watering is done — same "run once" shape as
+                    # the morning rotation, but there is no window 5 after
+                    # it, so this is where the day actually ends.
+                    break
 
                 else:
                     self.clock.sleep(60)

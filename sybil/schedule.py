@@ -35,6 +35,27 @@ from sybil import config
 
 
 # ==========================================================================
+# THE DAY, AT A GLANCE
+#
+#     09:00            morning watering rotation — every tile, once
+#     10:00 – 10:30    interaction 1 — visitors draw
+#     10:30 – 12:00    maintenance 1 — layers, then watering
+#     12:00 – 12:30    interaction 2
+#     12:30 – 14:00    maintenance 2
+#     14:00 – 14:30    interaction 3
+#     14:30 – 16:00    maintenance 3
+#     16:00 – 16:30    interaction 4 — last one open to visitors
+#     16:30 – 18:00    maintenance 4 — plus anything deferred earlier
+#     18:00            hard stop — evening watering rotation runs after
+#
+# This is a description, not the setting. The real times are DAY_START,
+# WINDOWS and DAY_END below — change one of those, this comment goes
+# stale. Run "python -m sybil.schedule" any time to print the REAL
+# timetable, generated fresh from whatever is actually set.
+# ==========================================================================
+
+
+# ==========================================================================
 # SETTINGS
 # ==========================================================================
 
@@ -62,9 +83,17 @@ DAY_START = time(9, 0)
 
 DAY_END = time(18, 0)
 # Hard stop. Maintenance window 4 finishes here whatever is left undone,
-# and the evening watering runs after it.
+# and the evening watering rotation begins here.
 # Set to None to let the last window run until the work is finished — every
 # layer gets applied, but nobody knows when they are going home.
+
+EVENING_WATER_END = time(19, 0)
+# How late the evening watering rotation may run before stopping, whatever
+# tiles are left unwatered. Mirrors DAY_START -> first window for the
+# morning: gives the evening rotation a real deadline instead of running
+# until every tile is done, however long that takes.
+# Set to None for no deadline — same as the old behaviour, runs until
+# finished.
 
 # --- What kind of day is it ---------------------------------------------
 
@@ -432,8 +461,6 @@ class Schedule:
         now = now or datetime.now()
         t = now.time()
 
-        if self.day_end is not None and t >= self.day_end:
-            return Phase.CLOSED
         if t < self.day_start:
             return Phase.CLOSED
 
@@ -448,6 +475,14 @@ class Schedule:
             if maintenance_start <= t < window_end:
                 return Phase.MAINTENANCE
 
+        # Falls through here once the last window's maintenance ends — the
+        # SAME way it falls through to MORNING_WATER before the day starts.
+        # day_end (if set) already bounds window 4's maintenance via
+        # _window_end(), so nothing further needs to check it here. This
+        # used to short-circuit straight to CLOSED instead, which is why
+        # main.py needed a special case to run the evening rotation at all
+        # — now it doesn't, EVENING_WATER is reached the same way
+        # MORNING_WATER always was.
         return Phase.EVENING_WATER
 
     def window_number(self, now=None):
@@ -492,9 +527,11 @@ class Schedule:
             index = self.window_number(now) - 1
             return _at(now, self._window_end(index))
 
-        if phase is Phase.EVENING_WATER and self.day_end is not None:
-            return _at(now, self.day_end)
+        if phase is Phase.EVENING_WATER and EVENING_WATER_END is not None:
+            return _at(now, EVENING_WATER_END)
 
+        # No fixed end time known — CLOSED before the day starts, or
+        # EVENING_WATER with EVENING_WATER_END set to None.
         return _at(now, time(23, 59))
 
     def seconds_left_in_phase(self, now=None):
@@ -561,7 +598,7 @@ class Schedule:
 
     def describe(self):
         print("Exhibition day — {} day".format(self.day_mode.value))
-        print("  {} watering rotation".format(self.day_start.strftime("%H:%M")))
+        print("  {} morning watering rotation".format(self.day_start.strftime("%H:%M")))
         for index, (start, maintenance_start) in enumerate(self.windows):
             end = self._window_end(index)
             print("  {}-{}  interaction {}   max {} visitors".format(
@@ -571,9 +608,12 @@ class Schedule:
                 maintenance_start.strftime("%H:%M"), end.strftime("%H:%M"),
                 index + 1))
         if self.day_end is not None:
-            print("  {} hard stop".format(self.day_end.strftime("%H:%M")))
+            print("  {} hard stop — evening watering rotation begins here,"
+                  " same as the morning one".format(
+                      self.day_end.strftime("%H:%M")))
         else:
-            print("  no hard stop — runs until the work is done")
+            print("  no hard stop — the last maintenance window runs until"
+                  " the work is done, then evening watering begins")
 
         total_drawings = len(self.windows) * self.cap
         if self.day_mode is DayMode.SUBSTRATE:
