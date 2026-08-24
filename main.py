@@ -69,7 +69,7 @@ DEBUG_MODE = True
 # Overrides the gate settings in sybil/pipeline.py — this is the only place
 # you need to change.
 
-MODE = "preview"
+MODE = "execute"
 # "preview"  Nothing connects to the robot. Every move is printed and
 #            timed. Safe to run anywhere, any time.
 # "execute"  Connects to ROS and moves the real arm.
@@ -85,14 +85,14 @@ RUN_ONLY = "interaction"
 
 # --- Time ------------------------------------------------------------------
 
-FAST_FORWARD = 120
+FAST_FORWARD = 1
 # How many times faster than real time the CLOCK runs.
 #   1   = real time — required when testing against tracking, since its
 #         waits are in real seconds.
 #   120 = a whole day in a few minutes, for checking the day's shape alone.
 # Ignored when MODE is "execute".
 
-PREVIEW_MOTION_SPEED = 60
+PREVIEW_MOTION_SPEED = 1
 # How many times faster than real time the PREVIEW ROBOT moves. Separate
 # from FAST_FORWARD: the clock can run at real speed while fake motions
 # still finish instantly. Ignored when MODE is "execute".
@@ -105,6 +105,13 @@ DAY_MODE = "substrate"
 # "substrate"  the normal day: visitors draw, layered, then watering.
 # "water"      a rest day: visitors still draw, but every pass is water.
 # Overrides DAY_MODE in schedule.py.
+
+ORIENTATION_MODE = "fixed"
+# "radial"  each frame keeps its own orientation from the tween — this is
+#           what the viewer shows, and what every path has used so far.
+# "fixed"   every frame is locked to the robot's live orientation at HOME,
+#           read once right after setup(). Avoids the wrist twisting along
+#           the path. Same setting, same meaning, as 304_send_to_robot.py.
 
 SHOW_CLOCK = True
 # True = every log line is stamped with the simulated time of day.
@@ -197,6 +204,7 @@ class DayRunner:
         # passed, purely because they did in real time while you were
         # reading a prompt. None of that should happen while testing.
         self.forced_window = None
+        self.home_frame = None    # set once, after setup(), if ORIENTATION_MODE is "fixed"
 
         # For TILE_SELECT_MODE == "start_then_auto": True once the very
         # first interaction of this run has consumed START_TILE_ID.
@@ -258,8 +266,16 @@ class DayRunner:
 
     def pick_driest_tile(self, candidates=None):
         """Whichever tile has gone longest without water. Used for idle
-        work and for spreading the rotation out sensibly."""
+        work and for spreading the rotation out sensibly.
+
+        Only considers tiles that actually HAVE a watering path. A tile
+        with no path can never be watered, so it can never move off "driest"
+        — without this filter, one pathless tile gets picked over and over,
+        forever, since a failed attempt does nothing to its last-watered
+        time.
+        """
         candidates = self.tiles.tiles if candidates is None else candidates
+        candidates = [t for t in candidates if t.has_path]
         if not candidates:
             return None
 
@@ -425,6 +441,9 @@ class DayRunner:
         uses lane 1, layer 3 uses lane 2, and so on.
         """
         base = Toolpath(job.frames, tile_id=job.tile_id, job_id=job.job_id)
+        if ORIENTATION_MODE == "fixed" and self.home_frame is not None:
+            base = base.with_fixed_orientation(self.home_frame)
+
         is_water = job.kind.is_water or layer == "water"
 
         what = "watering" if is_water else "layer {}".format(layer)
@@ -506,20 +525,40 @@ class DayRunner:
     # -- phases -----------------------------------------------------------
 
     def do_rotation(self, label):
-        """Water every tile, once, using its own path. Morning and evening."""
+        """Water every tile, once, using its own path. Morning and evening.
+
+        Prints a clear per-tile line as it goes — "tile_001 watered (1/25)"
+        — instead of the fact getting lost among the toolpath execution log
+        that run_job() prints for every single one.
+        """
         self.banner(label)
         every = self.tiles.tiles
-        self.log("{} tile(s) to water".format(len(every)))
+        total = len(every)
+        self.log("{} tile(s) to water".format(total))
 
         time_boxed = self.schedule.phase(self.clock.now()) is Phase.MORNING_WATER
+        watered = 0
+        skipped = 0
 
-        for tile in every:
+        for index, tile in enumerate(every, start=1):
             if time_boxed and not self.schedule.fits(
                     schedule.current_estimates()[1], now=self.clock.now()):
-                remaining = len(every) - every.index(tile)
+                remaining = total - index + 1
                 self.log("out of time — {} tile(s) not watered".format(remaining), 1)
                 break
-            self.water_tile(tile, source="tile_path")
+
+            ok = self.water_tile(tile, source="tile_path")
+            if ok:
+                watered += 1
+                print("  ✓  {} watered  ({}/{})".format(tile.id, watered, total),
+                      flush=True)
+            else:
+                skipped += 1
+                print("  ·  {} skipped — no watering path  ({}/{})".format(
+                    tile.id, index, total), flush=True)
+
+        print(flush=True)
+        self.log("{} watered, {} skipped".format(watered, skipped))
 
     def do_interaction(self):
         """One interaction window: visitors draw, layer 1 sprays live."""
@@ -711,6 +750,14 @@ class DayRunner:
             self.session = session
             self.executor = ToolpathExecutor(session)
             self.executor.setup()
+
+            # Read once, right after HOME, exactly when 304 does it. The
+            # robot returns to this same physical pose between every job,
+            # so one reading is good for the whole day.
+            self.home_frame = None
+            if ORIENTATION_MODE == "fixed":
+                self.home_frame = session.get_frame()
+
             self.say_ready()
 
             if RUN_ONLY != "day":

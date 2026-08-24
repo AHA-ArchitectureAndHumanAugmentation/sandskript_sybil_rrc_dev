@@ -30,7 +30,7 @@ from pathlib import Path
 # different set of joint angles, and WORK_OBJECT was "wobj_SprayingNet",
 # which caused wrong-location and singularity errors. Both are fixed here.
 
-HOME_CONFIG = [-89.68, -8.48, -191.38, -0.58, 22.8, -0.25]
+HOME_CONFIG = [90.00, 5.25, 65.00, -0.00, -68.75, -45.00]
 # The six joint angles, in degrees, that put the robot in its resting pose.
 # The robot returns here between every toolpath. Changing these moves where
 # the arm parks — get it wrong and it can park inside the structure.
