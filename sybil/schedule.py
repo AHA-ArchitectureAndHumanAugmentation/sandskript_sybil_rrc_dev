@@ -518,6 +518,14 @@ class Schedule:
         if phase is Phase.MORNING_WATER:
             return _at(now, self.windows[0][0])
 
+        if phase is Phase.CLOSED:
+            # Only means "before the day has started" now. Ends when the
+            # morning watering rotation begins — not the generic 23:59
+            # fallback below, which made this phase look like it lasted
+            # until nearly midnight even at 08:00, an hour before the day
+            # actually starts.
+            return _at(now, self.day_start)
+
         if phase is Phase.INTERACTION:
             for start, maintenance_start in self.windows:
                 if start <= t < maintenance_start:
