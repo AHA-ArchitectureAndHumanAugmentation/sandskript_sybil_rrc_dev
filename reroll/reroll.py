@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from compas.datastructures import Mesh
 from compas.geometry import barycentric_coordinates, bestfit_frame_numpy, closest_points_in_cloud_numpy
+from scipy.interpolate import splev, splprep
 
 # Load tiles: Rhino OBJ files to numpy arrays
 
@@ -87,6 +88,30 @@ def _rescale_to_true_size(V3d, F, UV):
     return UV * scale
 
 
+def _orient_to_world(V3d, UV):
+    # Orient ref layout to prevent LSCM's arbitrary output rotation
+    point, xaxis, yaxis = bestfit_frame_numpy(V3d)
+    normal = np.cross(xaxis, yaxis)
+    normal /= np.linalg.norm(normal)
+    world_axes = np.eye(3)
+    if np.dot(normal, world_axes[np.argmax(np.abs(normal))]) < 0:
+        normal = -normal
+
+    ref_x = world_axes[0] - np.dot(world_axes[0], normal) * normal
+    if np.linalg.norm(ref_x) < 1e-6:
+        ref_x = world_axes[1] - np.dot(world_axes[1], normal) * normal
+    ref_x /= np.linalg.norm(ref_x)
+    ref_y = np.cross(normal, ref_x)
+    reference = np.column_stack([(V3d - point) @ ref_x, (V3d - point) @ ref_y])
+
+    # best rotation lines UV up with reference tile
+    uv_c = UV - UV.mean(axis=0)
+    ref_c = reference - reference.mean(axis=0)
+    U, _, Vt = np.linalg.svd(uv_c.T @ ref_c)
+    R = Vt.T @ U.T
+    return UV @ R.T
+
+
 def unroll_tile(V3d: np.ndarray, F: np.ndarray, name: str = "tile") -> UnrolledTile:
     # Unroll one tile flat with LSCM
     try:
@@ -99,6 +124,7 @@ def unroll_tile(V3d: np.ndarray, F: np.ndarray, name: str = "tile") -> UnrolledT
 
     UV_raw = np.array(trimesh_lsc_mapping((V3d.tolist(), F.tolist())))
     UV = _rescale_to_true_size(V3d, F, UV_raw)
+    UV = _orient_to_world(V3d, UV)
     return UnrolledTile(V3d=V3d, F=F, UV=UV, name=name)
 
 
@@ -163,40 +189,77 @@ def reroll_point(tile: UnrolledTile, point2d, tol: float = 1e-3):
     return reroll_polyline(tile, [point2d], tol=tol)[0]
 
 
-def fit_curve_to_tile(tile: UnrolledTile, points2d, margin: float = 0.9) -> np.ndarray:
-    # Scale + centre an arbitrary 2D curve onto a tile's real flattened
-    # shape, so a curve authored in any coordinate space/units can be
-    # dropped onto any tile without needing that tile's actual UV numbers.
-    # margin (0-1) is how much of the tile's size the curve should fill.
+def smooth_curve(points2d, n: int = 40) -> np.ndarray:
+    # Resample a curve
     points2d = np.asarray(points2d, dtype=np.float64)
-    src_size = np.ptp(points2d, axis=0)
-    src_size[src_size < 1e-9] = 1.0  # degenerate curve on one axis
+    degree = min(2, len(points2d) - 1)
+    tck, _ = splprep(points2d.T, k=degree, s=0)
+    x, y = splev(np.linspace(0.0, 1.0, n), tck)
+    return np.column_stack([x, y])
+
+
+def tile_centroid_2d(tile: UnrolledTile) -> np.ndarray:
+    # Tile center made by averaging centroid of each mesh triangle
+    tri = tile.UV[tile.F]  # (n_faces, 3, 2)
+    tri_centroids = tri.mean(axis=1)
+    edge1, edge2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    tri_areas = np.abs(np.cross(edge1, edge2)) / 2
+    return (tri_centroids * tri_areas[:, None]).sum(axis=0) / tri_areas.sum()
+
+
+def fit_curves_to_tile(tile: UnrolledTile, curves_points, margin: float = 0.9) -> list[np.ndarray]:
+    # Fit every curve meant for one tile onto it together, as a single rigid
+    # group: one shared scale, one shared translation. Only scaling (never
+    # rotating) keeps each curve in the exact orientation it was drawn in;
+    # fitting as a group (rather than centering each curve individually)
+    # means curves offset from each other stay offset from each other,
+    # instead of every curve collapsing onto the tile's centre on its own.
+    # Never magnifies — only shrinks if the group is too big for the tile,
+    # or its real (non-rectangular) shape.
+    curves_points = [np.asarray(pts, dtype=np.float64) for pts in curves_points]
+    all_points = np.vstack(curves_points)
+    group_center = all_points.mean(axis=0)
+
+    src_size = np.ptp(all_points, axis=0)
+    src_size[src_size < 1e-9] = 1.0  # degenerate group on one axis
 
     tile_size = tile.UV.max(axis=0) - tile.UV.min(axis=0)
-    scale = np.min(tile_size / src_size) * margin
-    fitted = (points2d - points2d.mean(axis=0)) * scale + tile.UV.mean(axis=0)
+    scale = min(1.0, np.min(tile_size / src_size) * margin)
+    tile_center = tile_centroid_2d(tile)
 
-    # a bbox-based fit can still land near a tile's real (non-rectangular)
-    # edge — shrink toward the tile's centre until every point actually
-    # lands inside the real shape
-    tile_center = tile.UV.mean(axis=0)
     for shrink in np.linspace(1.0, 0.1, 10):
-        candidate = (fitted - tile_center) * shrink + tile_center
-        if all(hit is not None for hit in locate_points_2d(tile, candidate)):
-            return candidate
+        fitted = [(pts - group_center) * scale * shrink + tile_center for pts in curves_points]
+        if all(hit is not None for pts in fitted for hit in locate_points_2d(tile, pts)):
+            return fitted
 
-    raise ValueError(f"couldn't fit curve inside tile '{tile.name}' even after shrinking")
+    raise ValueError(f"couldn't fit curve(s) inside tile '{tile.name}' even after shrinking")
 
 
 
-# Curves (DM curves can be brought here through a JSON of points)
+# Curves (DM curves can be brought here through a JSON of points also)
 
 
 @dataclass
 class Curve:
     tile: str
     points: np.ndarray  # (N, 2), in that tile's local UV space
-    id: str = ""
+    name: str = ""
+
+
+def load_groove_points(filepath: str) -> np.ndarray:
+    # Load a captured groove/curve scan, e.g. from a depth camera:
+    # {"units": "m", "points": [[x, y, z], ...], ...} — a single 3D point
+    # cloud, not our Curve schema. Projects the points onto their own
+    # best-fit plane to get a 2D shape (in mm), ready for fit_curves_to_tile.
+    with open(filepath, "r") as f:
+        raw = json.load(f)
+
+    points3d = np.asarray(raw["points"], dtype=np.float64)
+    if raw.get("units") == "m":
+        points3d = points3d * 1000.0
+
+    point, xaxis, yaxis = bestfit_frame_numpy(points3d)
+    return np.column_stack([(points3d - point) @ xaxis, (points3d - point) @ yaxis])
 
 
 def load_curves_json(filepath: str) -> list[Curve]:
@@ -220,7 +283,7 @@ def load_curves_json(filepath: str) -> list[Curve]:
                 f"{filepath}: curve #{i} 'points' must be a list of at least 2 [x, y] "
                 f"pairs, got shape {points.shape}."
             )
-        curves.append(Curve(tile=entry["tile"], points=points, id=entry.get("id", f"curve_{i}")))
+        curves.append(Curve(tile=entry["tile"], points=points, name=entry.get("name", f"curve_{i}")))
 
     return curves
 
@@ -234,7 +297,7 @@ def reroll_curve(tile: UnrolledTile, curve: Curve):
     try:
         return reroll_polyline(tile, curve.points)
     except ValueError as e:
-        raise ValueError(f"curve '{curve.id}' (tile '{curve.tile}'): {e}") from e
+        raise ValueError(f"curve '{curve.name}' (tile '{curve.tile}'): {e}") from e
 
 
 

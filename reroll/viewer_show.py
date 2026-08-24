@@ -64,6 +64,7 @@ def net_y_offset_for(flat_tiles):
 
 def main():
     from compas_viewer import Viewer
+    from compas_viewer.config import CameraConfig, Config
 
     #Load the tiles and curves, and lay the tiles out in a net grid
     flat_tiles = build_tiles()
@@ -72,7 +73,7 @@ def main():
     net_y_offset = net_y_offset_for(flat_tiles)
 
     #Set up the viewer, groups 3D tiles in one group and the net in another
-    viewer = Viewer()
+    viewer = Viewer(config=Config(camera=CameraConfig(near=-10.0)))
     solid_group = viewer.scene.add_group(name="3d (rerolled)")
     net_group = viewer.scene.add_group(name="net (unrolled)")
 
@@ -90,9 +91,10 @@ def main():
 
         add_tile_mesh(solid_group, flat.V3d, flat.F, label, flat.V3d.mean(axis=0), SOLID_COLOR, "3d")
 
-        net_uv3 = np.column_stack([flat.net_uv, np.zeros(len(flat.net_uv))])
+        net_uv = flat.net_uv  # computed once and reused below, instead of re-deriving it twice
+        net_uv3 = np.column_stack([net_uv, np.zeros(len(net_uv))])
         net_uv3[:, 1] += net_y_offset
-        net_center = flat.net_uv.mean(axis=0)
+        net_center = net_uv.mean(axis=0)
         net_tag_position = (net_center[0], net_center[1] + net_y_offset, 0.0)
         add_tile_mesh(net_group, net_uv3, flat.F, label, net_tag_position, NET_COLOR, "net")
 
@@ -101,12 +103,12 @@ def main():
             color_i += 1
 
             curve3d = reroll_curve(flat, curve)
-            viewer.scene.add(Polyline(curve3d), parent=solid_group, name=f"{curve.id}_3d", linecolor=color, linewidth=4)
+            viewer.scene.add(Polyline(curve3d), parent=solid_group, name=f"{curve.name}_3d", linecolor=color, linewidth=4)
 
             net_points = flat.to_net(curve.points)
             net_points_3 = np.column_stack([net_points, np.zeros(len(net_points))])
             net_points_3[:, 1] += net_y_offset
-            viewer.scene.add(Polyline(net_points_3.tolist()), parent=net_group, name=f"{curve.id}_net", linecolor=color, linewidth=4)
+            viewer.scene.add(Polyline(net_points_3.tolist()), parent=net_group, name=f"{curve.name}_net", linecolor=color, linewidth=4)
 
     viewer.show()
 

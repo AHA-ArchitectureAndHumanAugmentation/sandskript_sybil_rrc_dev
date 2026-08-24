@@ -1,10 +1,10 @@
-# Fits every curves to a tile
-#[{"id": "curve_1", "tile": "tile_1", "points": [[x, y], [x, y], ...]}]
+# Fits every curve to its named tile
+# [{"name": "curve_1", "tile": "tile_1", "points": [[x, y], [x, y], ...]}]
 # Run with: python import_curves.py
 
 import json
 
-from reroll import Curve, curves_for_tile, fit_curve_to_tile, load_curves_json, load_tile_mesh, mesh_to_arrays, reroll_curve, unroll_tile
+from reroll import Curve, curves_for_tile, fit_curves_to_tile, load_curves_json, load_tile_mesh, mesh_to_arrays, reroll_curve, unroll_tile
 
 TILES_DIR = "tiles"
 CURVES_SOURCE = "FakeDanielaCurve.json"
@@ -16,32 +16,38 @@ def main():
     print(f"loaded {len(curves)} curve(s) from {CURVES_SOURCE}")
 
     fitted, failed = [], []
-    for name in sorted({curve.tile for curve in curves}):
-        tile_path = f"{TILES_DIR}/{name}.obj"
+    for tile_name in sorted({curve.tile for curve in curves}):
+        tile_path = f"{TILES_DIR}/{tile_name}.obj"
         try:
             V, F = mesh_to_arrays(load_tile_mesh(tile_path))
         except FileNotFoundError:
-            print(f"[{name}] ERROR: no {tile_path} — skipped")
-            failed.append(name)
+            print(f"[{tile_name}] ERROR: no {tile_path} — skipped")
+            failed.append(tile_name)
             continue
 
-        flat = unroll_tile(V, F, name=name)
+        flat = unroll_tile(V, F, name=tile_name)
+        tile_curves = curves_for_tile(curves, tile_name)
 
-        for curve in curves_for_tile(curves, name):
-            try:
-                points = fit_curve_to_tile(flat, curve.points)
-                reroll_curve(flat, Curve(tile=name, points=points, id=curve.id))  # confirms the fit actually works
-                fitted.append(Curve(tile=name, points=points, id=curve.id))
-                print(f"[{name}] '{curve.id}': fit OK ({len(points)} pts)")
-            except ValueError as e:
-                print(f"[{name}] '{curve.id}': ERROR: {e} — skipped")
-                failed.append(curve.id)
+        try:
+            # fit every curve on this tile together, as one group, so curves
+            # offset from each other stay offset from each other
+            fitted_points = fit_curves_to_tile(flat, [c.points for c in tile_curves])
+        except ValueError as e:
+            print(f"[{tile_name}] ERROR: {e} — skipped {len(tile_curves)} curve(s)")
+            failed += [c.name for c in tile_curves]
+            continue
+
+        for curve, points in zip(tile_curves, fitted_points):
+            fitted_curve = Curve(tile=tile_name, points=points, name=curve.name)
+            reroll_curve(flat, fitted_curve)  # confirms the fit actually works
+            fitted.append(fitted_curve)
+            print(f"[{tile_name}] '{curve.name}': fit OK ({len(points)} pts)")
 
     if not fitted:
         print("\nnothing fit — nothing was written.")
         return
 
-    raw = [{"id": c.id, "tile": c.tile, "points": c.points.tolist()} for c in fitted]
+    raw = [{"name": c.name, "tile": c.tile, "points": c.points.tolist()} for c in fitted]
     with open(CURVES_JSON_PATH, "w") as f:
         json.dump(raw, f, indent=2)
 
