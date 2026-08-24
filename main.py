@@ -56,7 +56,7 @@ from sybil.toolpath import Toolpath
 
 # --- The only safety gate ------------------------------------------------
 
-DEBUG_MODE = True
+DEBUG_MODE = False
 # THE ONE SWITCH. True = sit-and-watch mode:
 #
 #   - the viewer opens before EVERY toolpath, so you see where the arm
@@ -76,7 +76,7 @@ MODE = "preview"
 
 # --- What to run ---------------------------------------------------------
 
-RUN_ONLY = "interaction"
+RUN_ONLY = "day"
 # "day"           the whole thing, start to finish.
 # "interaction"   one interaction window only. Needs tracking running.
 # "maintenance"   one maintenance window only, on whatever is on disk from
@@ -85,7 +85,7 @@ RUN_ONLY = "interaction"
 
 # --- Time ------------------------------------------------------------------
 
-FAST_FORWARD = 120
+FAST_FORWARD = 60
 # How many times faster than real time the CLOCK runs.
 #   1   = real time — required when testing against tracking, since its
 #         waits are in real seconds.
@@ -97,7 +97,7 @@ PREVIEW_MOTION_SPEED = 60
 # from FAST_FORWARD: the clock can run at real speed while fake motions
 # still finish instantly. Ignored when MODE is "execute".
 
-START_AT = "10:00"
+START_AT = "09:00"
 # Where in the day to begin, as "HH:MM". None in preview = play the whole
 # day from the start. None in execute = start at the real time of day.
 
@@ -106,7 +106,7 @@ DAY_MODE = "substrate"
 # "water"      a rest day: visitors still draw, but every pass is water.
 # Overrides DAY_MODE in schedule.py.
 
-ORIENTATION_MODE = "radial"
+ORIENTATION_MODE = "auto"
 # "radial"  each frame keeps its own orientation from the tween — this is
 #           what the viewer shows, and what every path has used so far.
 # "fixed"   every frame is locked to the robot's live orientation at HOME,
