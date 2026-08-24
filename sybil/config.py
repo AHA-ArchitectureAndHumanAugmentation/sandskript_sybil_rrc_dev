@@ -60,17 +60,17 @@ PUMP_OUTPUT = "ABB_Scalable_IO_0_DO2"
 
 # --- Speeds (mm/s) -------------------------------------------------------
 
-HOME_SPEED = 300
+HOME_SPEED = 100
 # How fast the arm travels to and from its home pose. Not spraying, so this
 # is about time and safety rather than material. Higher = shorter day,
 # faster movement near the structure.
 
-APPROACH_SPEED = 200
+APPROACH_SPEED = 100
 # How fast it moves from the safe frame down to the first point of a path.
 # Deliberately slower than travel: this is the move that comes closest to
 # the net before spraying starts.
 
-TOOLPATH_SPEED = 600
+TOOLPATH_SPEED = 100
 # How fast it moves WHILE SPRAYING. This is the important one.
 # Slower = more material per millimetre, thicker line, longer cycle time.
 # Faster = thinner line, shorter cycle time.

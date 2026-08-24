@@ -46,7 +46,7 @@ PREVIEW_TIME_SCALE = 1.0    # 1.0 = real time. 0.05 = 20x faster.
 ACCELERATION = 20           # % of maximum
 ACCELERATION_RAMP = 20      # % of maximum
 
-TRAVEL_ZONE_MM = 10         # corner rounding between toolpath points.
+TRAVEL_ZONE_MM = 30         # corner rounding between toolpath points.
                             # 0 = stop at every point (slow, exact).
                             # Larger = smoother and faster, less exact.
 

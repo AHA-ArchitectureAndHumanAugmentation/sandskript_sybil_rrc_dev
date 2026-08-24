@@ -69,7 +69,7 @@ DEBUG_MODE = True
 # Overrides the gate settings in sybil/pipeline.py — this is the only place
 # you need to change.
 
-MODE = "execute"
+MODE = "preview"
 # "preview"  Nothing connects to the robot. Every move is printed and
 #            timed. Safe to run anywhere, any time.
 # "execute"  Connects to ROS and moves the real arm.
@@ -85,14 +85,14 @@ RUN_ONLY = "interaction"
 
 # --- Time ------------------------------------------------------------------
 
-FAST_FORWARD = 1
+FAST_FORWARD = 120
 # How many times faster than real time the CLOCK runs.
 #   1   = real time — required when testing against tracking, since its
 #         waits are in real seconds.
 #   120 = a whole day in a few minutes, for checking the day's shape alone.
 # Ignored when MODE is "execute".
 
-PREVIEW_MOTION_SPEED = 1
+PREVIEW_MOTION_SPEED = 60
 # How many times faster than real time the PREVIEW ROBOT moves. Separate
 # from FAST_FORWARD: the clock can run at real speed while fake motions
 # still finish instantly. Ignored when MODE is "execute".
@@ -106,7 +106,7 @@ DAY_MODE = "substrate"
 # "water"      a rest day: visitors still draw, but every pass is water.
 # Overrides DAY_MODE in schedule.py.
 
-ORIENTATION_MODE = "fixed"
+ORIENTATION_MODE = "radial"
 # "radial"  each frame keeps its own orientation from the tween — this is
 #           what the viewer shows, and what every path has used so far.
 # "fixed"   every frame is locked to the robot's live orientation at HOME,
@@ -118,7 +118,7 @@ SHOW_CLOCK = True
 
 # --- Which tile a drawing lands on ----------------------------------------
 
-TILE_SELECT_MODE = "fixed"
+TILE_SELECT_MODE = "auto"
 # "auto"             pick whichever A tile has had the least substrate
 #                    today. Spreads drawings across the surface on its own.
 # "fixed"            always use FIXED_TILE_ID below, every single time. For
@@ -684,7 +684,7 @@ class DayRunner:
 
     def run_part(self):
         if RUN_ONLY == "rotation":
-            self.do_rotation("WATERING ROTATION")
+            self.do_rotation("MORNING WATERING ROTATION")
             return
 
         if RUN_ONLY == "interaction":
@@ -778,14 +778,14 @@ class DayRunner:
                     if evening_done:
                         break
                     if morning_done:
-                        self.do_rotation("EVENING WATERING")
+                        self.do_rotation("EVENING WATERING ROTATION")
                         evening_done = True
                         continue
                     break
 
                 if phase is Phase.MORNING_WATER:
                     if not morning_done:
-                        self.do_rotation("MORNING WATERING")
+                        self.do_rotation("MORNING WATERING ROTATION")
                         morning_done = True
                     else:
                         self.idle()
@@ -798,7 +798,7 @@ class DayRunner:
 
                 elif phase is Phase.EVENING_WATER:
                     if not evening_done:
-                        self.do_rotation("EVENING WATERING")
+                        self.do_rotation("EVENING WATERING ROTATION")
                         evening_done = True
                     else:
                         self.clock.sleep(60)
