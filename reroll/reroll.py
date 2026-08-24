@@ -1,19 +1,13 @@
-# Unroll double-curved tile  and rerolling curves back onto it
+# Unroll double-curved tile and reroll curves back onto it
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from compas.datastructures import Mesh
-from compas.geometry import (
-    Frame,
-    Transformation,
-    barycentric_coordinates,
-    bestfit_frame_numpy,
-    closest_points_in_cloud_numpy,
-    transform_points_numpy,
-)
+from compas.geometry import barycentric_coordinates, bestfit_frame_numpy, closest_points_in_cloud_numpy
 
 # Load tiles: Rhino OBJ files to numpy arrays
 
@@ -34,6 +28,11 @@ def arrays_to_mesh(V: np.ndarray, F: np.ndarray) -> Mesh:
     return Mesh.from_vertices_and_faces(V.tolist(), F.tolist())
 
 
+def _natural_sort_key(path: Path):
+    # sorting tiles once unrolled
+    return [int(chunk) if chunk.isdigit() else chunk for chunk in re.split(r"(\d+)", path.stem)]
+
+
 def load_tiles_from_folder(folder: str, pattern: str = "*.obj"):
     # Load every OBJ in a folder and the tile name is grabbed from the file name
     folder_path = Path(folder)
@@ -43,7 +42,7 @@ def load_tiles_from_folder(folder: str, pattern: str = "*.obj"):
             "export each meshed Rhino tiles here as OBJ."
         )
 
-    paths = sorted(folder_path.glob(pattern))
+    paths = sorted(folder_path.glob(pattern), key=_natural_sort_key)
     if not paths:
         raise FileNotFoundError(
             f"No '{pattern}' files in {folder_path.resolve()} — "
@@ -60,7 +59,7 @@ def load_tiles_from_folder(folder: str, pattern: str = "*.obj"):
 # Unroll a tile flat using LSCM
 
 class UnrolledTile:
-    # V3d[F[i]] and UV[F[i]] are always the same triangle. one in 3D and one unrolled flat.
+    # V3d[F[i]] and UV[F[i]] are always the same triangle. One in 3D and one unrolled flat.
 
     def __init__(self, V3d: np.ndarray, F: np.ndarray, UV: np.ndarray, name: str = "tile"):
         self.V3d = V3d
@@ -69,22 +68,22 @@ class UnrolledTile:
         self.name = name
         self.net_offset = np.zeros(2)
 
+    def to_net(self, points2d) -> np.ndarray:
+        # Map points given in this tile's own UV space into unrolled net space
+        return np.asarray(points2d, dtype=np.float64) + self.net_offset
+
     @property
     def net_uv(self) -> np.ndarray:
-        return self.UV + self.net_offset
+        return self.to_net(self.UV)
 
 
 def _rescale_to_true_size(V3d, F, UV):
     # LSCM comes out at a random scale because of the triangulation. Rescales to mm using the median ratio of 3D edge length to unrolled edge length.
-    len3d = []
-    len2d = []
-    for a, b, c in F:
-        for i, j in ((a, b), (b, c), (c, a)):
-            len3d.append(np.linalg.norm(V3d[i] - V3d[j]))
-            len2d.append(np.linalg.norm(UV[i] - UV[j]))
-    len3d = np.array(len3d)
-    len2d = np.array(len2d)
-    scale = float(np.median(len3d[len2d > 1e-12] / len2d[len2d > 1e-12]))
+    edges = np.concatenate([F[:, (0, 1)], F[:, (1, 2)], F[:, (2, 0)]])
+    len3d = np.linalg.norm(V3d[edges[:, 0]] - V3d[edges[:, 1]], axis=1)
+    len2d = np.linalg.norm(UV[edges[:, 0]] - UV[edges[:, 1]], axis=1)
+    valid = len2d > 1e-12
+    scale = np.median(len3d[valid] / len2d[valid])
     return UV * scale
 
 
@@ -103,17 +102,11 @@ def unroll_tile(V3d: np.ndarray, F: np.ndarray, name: str = "tile") -> UnrolledT
     return UnrolledTile(V3d=V3d, F=F, UV=UV, name=name)
 
 
-def fit_tile_frame(V3d: np.ndarray) -> Frame:
-    # Best-fit plane through a tile's points
+def plane_fit_report(V3d: np.ndarray) -> dict:
+    # Extra curvy tiles are split into smaller tiles to prevent distortion. Projects onto the tile's own best-fit plane and checks how far the surface strays off of it.
     point, xaxis, yaxis = bestfit_frame_numpy(V3d)
-    return Frame(point, xaxis, yaxis)
-
-
-def plane_fit_report(V3d: np.ndarray, F: np.ndarray) -> dict:
-    # Extra curvy tiles are split into smaller tiles to prevent distortion
-    frame = fit_tile_frame(V3d)
-    T = Transformation.from_change_of_basis(Frame.worldXY(), frame)
-    local = np.array(transform_points_numpy(V3d, T))
+    zaxis = np.cross(xaxis, yaxis)
+    local = (V3d - point) @ np.array([xaxis, yaxis, zaxis]).T
     off_plane = local[:, 2]
     in_plane_extent = max(np.ptp(local[:, 0]), np.ptp(local[:, 1]))
     return {
@@ -132,30 +125,19 @@ def _to_xyz(points2d):
 
 
 def locate_points_2d(tile: UnrolledTile, points2d, tol: float = 1e-3):
-    # Find which triangle each point is in
+    # Find which triangle each point of the curve sits in
     points2d = np.asarray(points2d, dtype=np.float64)
     centroids = tile.UV[tile.F].mean(axis=1)
     nearest_face, _ = closest_points_in_cloud_numpy(_to_xyz(points2d), _to_xyz(centroids))
 
     results = []
     for p, fi in zip(points2d, nearest_face):
-        face = tile.F[fi]
-        w = np.array(barycentric_coordinates(p, tile.UV[face]))
-        if w.min() >= -tol:
-            results.append((int(fi), w))
-            continue
-
-        # if the nearest centroid's triangle didn't  contain the point go check the edges
-        best = None
-        for fj, face in enumerate(tile.F):
-            w = np.array(barycentric_coordinates(p, tile.UV[face]))
-            margin = w.min()
-            if margin >= 0.0:
-                best = (fj, w)
-                break
-            if best is None or margin > best[1].min():
-                best = (fj, w)
-        results.append(best if best is not None and best[1].min() >= -tol else None)
+        w = np.array(barycentric_coordinates(p, tile.UV[tile.F[fi]]))
+        if w.min() < -tol:
+            all_weights = [barycentric_coordinates(p, tile.UV[face]) for face in tile.F]
+            fi = int(np.argmax([min(w) for w in all_weights]))
+            w = np.array(all_weights[fi])
+        results.append((int(fi), w) if w.min() >= -tol else None)
 
     return results
 
@@ -181,8 +163,33 @@ def reroll_point(tile: UnrolledTile, point2d, tol: float = 1e-3):
     return reroll_polyline(tile, [point2d], tol=tol)[0]
 
 
+def fit_curve_to_tile(tile: UnrolledTile, points2d, margin: float = 0.9) -> np.ndarray:
+    # Scale + centre an arbitrary 2D curve onto a tile's real flattened
+    # shape, so a curve authored in any coordinate space/units can be
+    # dropped onto any tile without needing that tile's actual UV numbers.
+    # margin (0-1) is how much of the tile's size the curve should fill.
+    points2d = np.asarray(points2d, dtype=np.float64)
+    src_size = np.ptp(points2d, axis=0)
+    src_size[src_size < 1e-9] = 1.0  # degenerate curve on one axis
 
-# Curves (can be brought here through a JSON of points)
+    tile_size = tile.UV.max(axis=0) - tile.UV.min(axis=0)
+    scale = np.min(tile_size / src_size) * margin
+    fitted = (points2d - points2d.mean(axis=0)) * scale + tile.UV.mean(axis=0)
+
+    # a bbox-based fit can still land near a tile's real (non-rectangular)
+    # edge — shrink toward the tile's centre until every point actually
+    # lands inside the real shape
+    tile_center = tile.UV.mean(axis=0)
+    for shrink in np.linspace(1.0, 0.1, 10):
+        candidate = (fitted - tile_center) * shrink + tile_center
+        if all(hit is not None for hit in locate_points_2d(tile, candidate)):
+            return candidate
+
+    raise ValueError(f"couldn't fit curve inside tile '{tile.name}' even after shrinking")
+
+
+
+# Curves (DM curves can be brought here through a JSON of points)
 
 
 @dataclass
@@ -218,12 +225,6 @@ def load_curves_json(filepath: str) -> list[Curve]:
     return curves
 
 
-def save_curves_json(curves: list[Curve], filepath: str) -> None:
-    raw = [{"id": c.id, "tile": c.tile, "points": np.asarray(c.points).tolist()} for c in curves]
-    with open(filepath, "w") as f:
-        json.dump(raw, f, indent=2)
-
-
 def curves_for_tile(curves: list[Curve], tile_name: str) -> list[Curve]:
     return [c for c in curves if c.tile == tile_name]
 
@@ -241,40 +242,11 @@ def reroll_curve(tile: UnrolledTile, curve: Curve):
 
 
 def layout_tiles_row(tiles: list[UnrolledTile], gap: float = 50.0) -> None:
-    # Orient tiles so that they create the net of the overall 3D surface: fit one
-    # plane through every tile's 3D points, project each tile's 3D centroid onto
-    # it, and place the tile there. That keeps tiles in the same relative
-    # arrangement they have on the real surface, so it's easy to tell which
-    # unrolled tile is where. gap pushes tiles outward from the surface centre
-    # so neighbours don't touch.
-    all_V3d = np.vstack([tile.V3d for tile in tiles])
-    point, plane_x, plane_y = bestfit_frame_numpy(all_V3d)
+    # Arrange tiles in a grid. Every cell is sized to fit the largest tile to prevent collision.
+    cols = int(np.ceil(np.sqrt(len(tiles))))
+    sizes = [tile.UV.max(axis=0) - tile.UV.min(axis=0) for tile in tiles]
+    cell = np.max(sizes, axis=0) + gap
 
-    # bestfit_frame_numpy's axes are arbitrary — pin the plane to world axes
-    # instead, so the net's orientation is the same every run.
-    normal = np.cross(plane_x, plane_y)
-    normal /= np.linalg.norm(normal)
-    world_axes = np.eye(3)
-    if np.dot(normal, world_axes[np.argmax(np.abs(normal))]) < 0:
-        normal = -normal
-
-    xaxis = world_axes[0] - np.dot(world_axes[0], normal) * normal
-    if np.linalg.norm(xaxis) < 1e-6:
-        xaxis = world_axes[1] - np.dot(world_axes[1], normal) * normal
-    xaxis /= np.linalg.norm(xaxis)
-    yaxis = np.cross(normal, xaxis)
-
-    frame = Frame(point, xaxis, yaxis)
-    T = Transformation.from_change_of_basis(Frame.worldXY(), frame)
-
-    centroids_3d = [tile.V3d.mean(axis=0) for tile in tiles]
-    targets = np.array(transform_points_numpy(centroids_3d, T))[:, :2]
-    center = targets.mean(axis=0)
-
-    for tile, target in zip(tiles, targets):
-        direction = target - center
-        norm = np.linalg.norm(direction)
-        push = direction / norm * gap if norm > 1e-9 else np.zeros(2)
-
-        uv_center = (tile.UV.min(axis=0) + tile.UV.max(axis=0)) / 2
-        tile.net_offset = target + push - uv_center
+    for i, tile in enumerate(tiles):
+        col, row = i % cols, i // cols
+        tile.net_offset = np.array([col, -row]) * cell - tile.UV.min(axis=0)
