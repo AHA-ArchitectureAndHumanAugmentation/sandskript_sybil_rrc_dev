@@ -208,13 +208,20 @@ def tile_centroid_2d(tile: UnrolledTile) -> np.ndarray:
 
 
 def fit_curves_to_tile(tile: UnrolledTile, curves_points, margin: float = 0.9) -> list[np.ndarray]:
-    # Fit every curve meant for one tile onto it together as a group
+    # Fit every curve meant for one tile onto it together, as a single rigid
+    # group: one shared scale, one shared translation. Only scaling (never
+    # rotating) keeps each curve in the exact orientation it was drawn in;
+    # fitting as a group (rather than centering each curve individually)
+    # means curves offset from each other stay offset from each other,
+    # instead of every curve collapsing onto the tile's centre on its own.
+    # Never magnifies — only shrinks if the group is too big for the tile,
+    # or its real (non-rectangular) shape.
     curves_points = [np.asarray(pts, dtype=np.float64) for pts in curves_points]
     all_points = np.vstack(curves_points)
     group_center = all_points.mean(axis=0)
 
     src_size = np.ptp(all_points, axis=0)
-    src_size[src_size < 1e-9] = 1.0  # margin
+    src_size[src_size < 1e-9] = 1.0  # degenerate group on one axis
 
     tile_size = tile.UV.max(axis=0) - tile.UV.min(axis=0)
     scale = min(1.0, np.min(tile_size / src_size) * margin)
@@ -240,7 +247,10 @@ class Curve:
 
 
 def load_groove_points(filepath: str) -> np.ndarray:
-    # Load a captured groove/curve scan
+    # Load a captured groove/curve scan, e.g. from a depth camera:
+    # {"units": "m", "points": [[x, y, z], ...], ...} — a single 3D point
+    # cloud, not our Curve schema. Projects the points onto their own
+    # best-fit plane to get a 2D shape (in mm), ready for fit_curves_to_tile.
     with open(filepath, "r") as f:
         raw = json.load(f)
 

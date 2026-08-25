@@ -29,7 +29,8 @@ def main():
         tile_curves = curves_for_tile(curves, tile_name)
 
         try:
-            # fit every curve on one tiles as one group
+            # fit every curve on this tile together, as one group, so curves
+            # offset from each other stay offset from each other
             fitted_points = fit_curves_to_tile(flat, [c.points for c in tile_curves])
         except ValueError as e:
             print(f"[{tile_name}] ERROR: {e} — skipped {len(tile_curves)} curve(s)")
