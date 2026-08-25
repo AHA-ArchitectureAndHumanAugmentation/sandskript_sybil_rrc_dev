@@ -1,59 +1,137 @@
-# Fits every curve to its named tile
-# [{"name": "curve_1", "tile": "tile_1", "points": [[x, y], [x, y], ...]}]
+# Turns one drawn curve into a 3D path resting on its assigned tile.
+#
+# THE POKE
+# Listens on TILE_POKE_ADDRESS for a message telling it which tile a
+# drawing was assigned to: {"tile_id": "tile_018"}. Not wired up to
+# manager.py yet — who sends this, and what else it carries, is still to
+# be decided.
+#
+# On a poke it takes the newest file in data/drawings/ (raw groove points,
+# camera space, mm — see pathrecognition/groove_detect.py), fits + rerolls
+# it onto the assigned tile's real 3D surface, resamples to
+# SMOOTH_POINTS points along a degree-2 curve, builds a tangent/normal
+# frame at each point, and writes the result to data/3D_curve_on_surface/
+# in the same {"frames": [...], "tile_id": ...} shape as data/compas/.
+#
 # Run with: python import_curves.py
 
 import json
+import re
+from datetime import datetime
+from pathlib import Path
 
-from reroll import Curve, curves_for_tile, fit_curves_to_tile, load_curves_json, load_tile_mesh, mesh_to_arrays, reroll_curve, unroll_tile
+import zmq
+from compas.data import json_dump
+
+from reroll import (
+    fit_curves_to_tile,
+    load_groove_points,
+    load_tile_mesh,
+    mesh_to_arrays,
+    reroll_polyline,
+    smooth_curve,
+    surface_frames,
+    unroll_tile,
+)
 
 TILES_DIR = "tiles"
-CURVES_SOURCE = "FakeDanielaCurve.json"
-CURVES_JSON_PATH = "tile_curves.json"
+DRAWINGS_DIR = Path(__file__).resolve().parent.parent / "data" / "drawings"
+OUTPUT_DIR = Path(__file__).resolve().parent.parent / "data" / "3D_curve_on_surface"
+
+TILE_POKE_ADDRESS = "tcp://0.0.0.0:5559"
+# Placeholder — nothing sends this yet.
+
+SMOOTH_POINTS = 50
+
+
+def newest_drawing() -> Path:
+    files = sorted(DRAWINGS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    if not files:
+        raise FileNotFoundError(f"no drawings in {DRAWINGS_DIR}")
+    return files[-1]
+
+
+def to_reroll_tile_name(sybil_tile_id: str) -> str:
+    # sybil's tile ids are zero-padded ("tile_018", from surfaces/*.obj);
+    # reroll's meshes are not ("tile_18", from reroll/tiles/*.obj). Same
+    # tile, same number, different width.
+    match = re.search(r"(\d+)$", sybil_tile_id)
+    if not match:
+        raise ValueError(f"no tile number found in '{sybil_tile_id}'")
+    return f"tile_{int(match.group(1))}"
+
+
+def project_onto_tile(drawing_path: Path, sybil_tile_id: str):
+    reroll_name = to_reroll_tile_name(sybil_tile_id)
+    tile_path = Path(TILES_DIR) / f"{reroll_name}.obj"
+    if not tile_path.exists():
+        raise FileNotFoundError(f"no reroll mesh for {sybil_tile_id} at {tile_path}")
+
+    V, F = mesh_to_arrays(load_tile_mesh(str(tile_path)))
+    tile = unroll_tile(V, F, name=reroll_name)
+
+    points2d = load_groove_points(str(drawing_path))
+    fitted_points, = fit_curves_to_tile(tile, [points2d])
+    points3d = reroll_polyline(tile, fitted_points)
+
+    smoothed3d = smooth_curve(points3d, n=SMOOTH_POINTS)
+    return surface_frames(tile, smoothed3d)
+
+
+def save_result(frames, sybil_tile_id: str, captured_at: datetime) -> Path:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = captured_at.strftime("%Y-%m-%d_%H-%M-%S")
+    out_path = OUTPUT_DIR / f"{stamp}_{sybil_tile_id}.json"
+    json_dump({"frames": frames, "tile_id": sybil_tile_id}, out_path)
+    return out_path
+
+
+def handle_poke(sybil_tile_id: str) -> Path:
+    drawing_path = newest_drawing()
+    print(f"[import_curves] {drawing_path.name} -> {sybil_tile_id}")
+
+    raw = json.loads(drawing_path.read_text())
+    captured_at_str = raw.get("captured_at")
+    captured_at = (
+        datetime.strptime(captured_at_str, "%Y-%m-%d %H:%M:%S")
+        if captured_at_str else datetime.now()
+    )
+
+    frames = project_onto_tile(drawing_path, sybil_tile_id)
+    out_path = save_result(frames, sybil_tile_id, captured_at)
+    print(f"[import_curves] wrote {len(frames)} frame(s) to {out_path}")
+    return out_path
 
 
 def main():
-    curves = load_curves_json(CURVES_SOURCE)
-    print(f"loaded {len(curves)} curve(s) from {CURVES_SOURCE}")
+    context = zmq.Context()
+    socket = context.socket(zmq.PULL)
+    socket.bind(TILE_POKE_ADDRESS)
+    print(f"listening for tile pokes on {TILE_POKE_ADDRESS}")
 
-    fitted, failed = [], []
-    for tile_name in sorted({curve.tile for curve in curves}):
-        tile_path = f"{TILES_DIR}/{tile_name}.obj"
-        try:
-            V, F = mesh_to_arrays(load_tile_mesh(tile_path))
-        except FileNotFoundError:
-            print(f"[{tile_name}] ERROR: no {tile_path} — skipped")
-            failed.append(tile_name)
-            continue
+    try:
+        while True:
+            raw = socket.recv_string()
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                print("ignoring a poke that is not JSON")
+                continue
 
-        flat = unroll_tile(V, F, name=tile_name)
-        tile_curves = curves_for_tile(curves, tile_name)
+            sybil_tile_id = message.get("tile_id")
+            if not sybil_tile_id:
+                print("ignoring a poke with no tile_id")
+                continue
 
-        try:
-            # fit every curve on this tile together, as one group, so curves
-            # offset from each other stay offset from each other
-            fitted_points = fit_curves_to_tile(flat, [c.points for c in tile_curves])
-        except ValueError as e:
-            print(f"[{tile_name}] ERROR: {e} — skipped {len(tile_curves)} curve(s)")
-            failed += [c.name for c in tile_curves]
-            continue
-
-        for curve, points in zip(tile_curves, fitted_points):
-            fitted_curve = Curve(tile=tile_name, points=points, name=curve.name)
-            reroll_curve(flat, fitted_curve)  # confirms the fit actually works
-            fitted.append(fitted_curve)
-            print(f"[{tile_name}] '{curve.name}': fit OK ({len(points)} pts)")
-
-    if not fitted:
-        print("\nnothing fit — nothing was written.")
-        return
-
-    raw = [{"name": c.name, "tile": c.tile, "points": c.points.tolist()} for c in fitted]
-    with open(CURVES_JSON_PATH, "w") as f:
-        json.dump(raw, f, indent=2)
-
-    print(f"\nwrote {len(fitted)} fitted curve(s) to {CURVES_JSON_PATH}")
-    if failed:
-        print(f"skipped {len(failed)}: {failed}")
+            try:
+                handle_poke(sybil_tile_id)
+            except (FileNotFoundError, ValueError) as e:
+                print(f"ERROR: {e}")
+    except KeyboardInterrupt:
+        print("\nstopped.")
+    finally:
+        socket.close()
+        context.term()
 
 
 if __name__ == "__main__":

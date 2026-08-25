@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 from compas.datastructures import Mesh
-from compas.geometry import barycentric_coordinates, bestfit_frame_numpy, closest_points_in_cloud_numpy
+from compas.geometry import Frame, barycentric_coordinates, bestfit_frame_numpy, closest_points_in_cloud_numpy
 from scipy.interpolate import splev, splprep
 
 # Load tiles: Rhino OBJ files to numpy arrays
@@ -189,13 +189,14 @@ def reroll_point(tile: UnrolledTile, point2d, tol: float = 1e-3):
     return reroll_polyline(tile, [point2d], tol=tol)[0]
 
 
-def smooth_curve(points2d, n: int = 40) -> np.ndarray:
-    # Resample a curve
-    points2d = np.asarray(points2d, dtype=np.float64)
-    degree = min(2, len(points2d) - 1)
-    tck, _ = splprep(points2d.T, k=degree, s=0)
-    x, y = splev(np.linspace(0.0, 1.0, n), tck)
-    return np.column_stack([x, y])
+def smooth_curve(points, n: int = 40) -> np.ndarray:
+    # Resample a curve to n evenly spaced points along a degree<=2 spline.
+    # Works on 2D or 3D points — whatever dimension comes in is what comes
+    # back out.
+    points = np.asarray(points, dtype=np.float64)
+    degree = min(2, len(points) - 1)
+    tck, _ = splprep(points.T, k=degree, s=0)
+    return np.array(splev(np.linspace(0.0, 1.0, n), tck)).T
 
 
 def tile_centroid_2d(tile: UnrolledTile) -> np.ndarray:
@@ -298,6 +299,45 @@ def reroll_curve(tile: UnrolledTile, curve: Curve):
         return reroll_polyline(tile, curve.points)
     except ValueError as e:
         raise ValueError(f"curve '{curve.name}' (tile '{curve.tile}'): {e}") from e
+
+
+def surface_frames(tile: UnrolledTile, points3d) -> list[Frame]:
+    # A frame at each point of a 3D curve resting on the tile: xaxis is the
+    # curve's own tangent (flattened against the surface), yaxis completes a
+    # right-handed frame whose implied z is the surface normal. The normal
+    # comes from whichever mesh face is nearest that point, so it tracks the
+    # tile's real curvature rather than assuming one flat plane for the
+    # whole tile.
+    points3d = np.asarray(points3d, dtype=np.float64)
+    centroids = tile.V3d[tile.F].mean(axis=1)
+    nearest_face, _ = closest_points_in_cloud_numpy(points3d, centroids)
+
+    n = len(points3d)
+    frames = []
+    for i, point in enumerate(points3d):
+        a, b, c = tile.V3d[tile.F[nearest_face[i]]]
+        normal = np.cross(b - a, c - a)
+        normal /= np.linalg.norm(normal)
+
+        if n < 2:
+            tangent = np.array([1.0, 0.0, 0.0])
+        elif i == 0:
+            tangent = points3d[1] - points3d[0]
+        elif i == n - 1:
+            tangent = points3d[-1] - points3d[-2]
+        else:
+            tangent = points3d[i + 1] - points3d[i - 1]
+
+        tangent = tangent - np.dot(tangent, normal) * normal
+        if np.linalg.norm(tangent) < 1e-9:
+            tangent = np.array([1.0, 0.0, 0.0])
+        xaxis = tangent / np.linalg.norm(tangent)
+        yaxis = np.cross(normal, xaxis)
+        yaxis /= np.linalg.norm(yaxis)
+
+        frames.append(Frame(point, xaxis, yaxis))
+
+    return frames
 
 
 
